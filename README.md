@@ -17,6 +17,8 @@ It is based on PhantomBot v3.24.7.0. There are no releases or published images; 
 
 ## What is different
 
+- **Java:** runs on Java 25 instead of 17, with Java 25 runtimes included. There is no runtime for 32-bit ARM, since Eclipse
+  Temurin has no Java 25 build for it.
 - **Build:** Gradle (with the wrapper) instead of Ant and Ivy, in the standard `src/main/java` layout, so any Java IDE imports it
   directly. Unused classes, language keys and web files were removed.
 - **Application:** the bot runs as a Spring Boot application. Its parts are Spring beans with constructor injection, created when
@@ -29,13 +31,13 @@ It is based on PhantomBot v3.24.7.0. There are no releases or published images; 
 - **Errors:** a failing background task is logged instead of disappearing, and a database that can not be opened ends the bot
   with a message instead of leaving it hanging.
 - **Secrets in logs:** passwords and tokens are kept out of the logs, debug output and request logs.
-- **Tests:** about 430 unit and contract tests and 300 integration tests, which start real bots in temporary folders and check
+- **Tests:** about 440 unit and contract tests and 300 integration tests, which start real bots in temporary folders and check
   every web route with every kind of sign-in, the websockets, the database stores, the console commands, and the startup and
   shutdown order. Upstream has no tests.
 - **Fixes:** a number of upstream bugs are fixed here, among them `!blacklist add` and `remove`, `!notice addgame`, the VIP flag
   being set backwards, refreshed tokens not being saved after a save on the OAuth page, console setup commands losing their
-  answers, script timers running on after the database closed at shutdown, and the bot and broadcaster not being looked up again
-  after a settings save.
+  answers, script timers running on after the database closed at shutdown, the bot and broadcaster not being looked up again
+  after a settings save, and a `restartcmd` of several words running only its first word on Linux and macOS.
 
 ## What stays the same
 
@@ -46,7 +48,8 @@ It is based on PhantomBot v3.24.7.0. There are no releases or published images; 
 
 ## Performance
 
-Measured against upstream v3.24.7.0 with throwaway bots on the same CPUs:
+Measured against upstream v3.24.7.0 with throwaway bots on the same CPUs, while this version still ran on Java 17. On Java 25
+it measures the same in every row except idle memory, which is about 50 MB higher, and startup, which is no slower:
 
 | | This version | Upstream |
 |---|---|---|
@@ -69,10 +72,10 @@ sharing archive (`PhantomBot.jsa`) in the background; later starts use it and ar
 
 ## Requirements
 
-The same as upstream PhantomBot. The built bot includes Java runtimes for Windows (x64), macOS (Apple silicon) and Linux (x64,
-ARM 64-bit and ARM 32-bit); other systems, such as Intel Macs and 32-bit Windows, need a
-[Java 17 runtime](https://adoptium.net/temurin/releases?version=17).
-Building it needs a Java 17 JDK; the Gradle wrapper downloads Gradle itself.
+Java 25, where upstream PhantomBot uses Java 17. The built bot includes Java 25 runtimes for Windows 10 and later (x64), macOS
+(Apple silicon) and Linux (x64 and ARM 64-bit); other systems, such as Intel Macs and 32-bit ones, need a
+[Java 25 runtime](https://adoptium.net/temurin/releases?version=25).
+Building it needs a Java 25 JDK; the Gradle wrapper downloads Gradle itself.
 
 ## Building and running
 
