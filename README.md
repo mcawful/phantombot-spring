@@ -1,104 +1,132 @@
 
-# <img alt="PhantomBot" src="https://phantombot.dev/common/images/brand.png" width="600px"/>
+# PhantomBot on Spring Boot
 
-![Java CI](https://github.com/PhantomBot/PhantomBot/workflows/Java%20CI/badge.svg)
-[![GitHub license](https://img.shields.io/github/license/PhantomBot/PhantomBot)](https://github.com/PhantomBot/PhantomBot/blob/master/LICENSE)
-[![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/PhantomBot/PhantomBot?sort=semver)](https://github.com/PhantomBot/PhantomBot/releases/latest)
-[<img src="https://discordapp.com/api/guilds/107910097937682432/widget.png?style=shield">](https://discord.gg/YKvMd78)
+![Java CI](https://github.com/mcawful/phantombot-spring/actions/workflows/ci.yml/badge.svg)
+[![GitHub license](https://img.shields.io/github/license/mcawful/phantombot-spring)](LICENSE)
 
-[**PhantomBot**](https://phantombot.dev) is a Twitch chat bot powered by Java. PhantomBot has many modern features out of the box such as a built-in webpanel, enhanced moderation, games, a point system, raffles, custom commands, a music player, and more. PhantomBot can also be integrated with many services such as [Discord](https://discordapp.com/), [TipeeeStream](https://tipeeestream.com), [StreamLabs](https://streamlabs.com) and [StreamElements](https://streamelements.com)!
+A proof of concept: [**PhantomBot**](https://github.com/PhantomBot/PhantomBot), the Twitch chat bot, restructured on Spring Boot
+and Gradle. It is the same bot: the same commands, panel, pages, settings, database and scripts. What changed is how it is built,
+organized and tested. It shows what PhantomBot looks like as a Spring Boot project, and what that costs and gains.
 
-Additional functionality is enabled through the use of third-party modules.
+> [!IMPORTANT]
+> This is an unofficial experiment, not a replacement for PhantomBot. To run a bot for your channel, use the
+> [official PhantomBot](https://github.com/PhantomBot/PhantomBot). This version is not supported by the PhantomBot team: please
+> do not ask about it on the PhantomBot Discord or issue tracker.
 
-* [Get PhantomBot](https://phantombot.dev "PhantomBot Guides and OAuth")
-* [Security Policy](https://github.com/PhantomBot/PhantomBot/blob/master/SECURITY.md)
+It is based on PhantomBot v3.24.7.0. There are no releases or published images; build it from source as described below.
 
-## System Requirements
+## What is different
 
-- Microsoft Windows
-  - Windows 10 or 11; Windows Server 2019, 2022, or 2025 (64-bit, x64)
-    - No additional requirements
-  - Windows 10; Windows Server 2019 or 2022 (32-bit, x86)
-    - [Eclipse Temurin 17 JRE](https://adoptium.net/temurin/releases?version=17&os=windows&arch=x32&mode=filter)
-- macOS
-  - macOS 12 (Monterey) or later (Intel or Apple silicon, 64-bit, x64)
-    - No additional requirements
-- Linux
-  - Any GCC-based Linux (Ubuntu, Debian, CentOS, etc)
-    - Intel/AMD (64-bit, x64)
-      - glibc 2.12 or later
-    - ARM 64-bit (Raspberry Pi 4/5 with 64-bit enabled, etc)
-      - glibc 2.17 or later
-    - ARM 32-bit HF (Raspberry Pi 3, etc)
-      - glibc 2.23 or later
-  - Any musl-based Linux (Alpine, etc) equivilent to Alpine 3.5 or later (64-bit, x64)
-    - [Eclipse Temurin 17 JRE](https://adoptium.net/temurin/releases?version=17&os=alpine-linux&arch=x64&mode=filter)
-- Other OSes and Processors
-  - Check support for JDK 17 at [Eclipse Temurin Supported Platforms](https://adoptium.net/supported-platforms)
-  
+- **Build:** Gradle (with the wrapper) instead of Ant and Ivy, in the standard `src/main/java` layout, so any Java IDE imports it
+  directly. Unused classes, language keys and web files were removed.
+- **Application:** the bot runs as a Spring Boot application. Its parts are Spring beans with constructor injection instead of
+  static singletons, split into services by feature (Twitch sign-in, chat connection, command dispatch, panel users, passkeys,
+  console commands, database, backups, update checks), and they start and stop in a fixed order.
+- **Web server:** Spring WebFlux on Reactor Netty, with Spring Security for sign-in, instead of a hand-written Netty server. The
+  pages, the API, Bot Setup and OAuth are controllers; the panel's websocket actions are separate classes.
+- **Settings:** each area has a typed settings class, and a test keeps them in step with the generated Bot Setup page. Saving the
+  Twitch Client ID or Secret there now gets a new app token right away.
+- **Errors:** a failing background task is logged instead of disappearing, and a database that can not be opened ends the bot
+  with a message instead of leaving it hanging.
+- **Secrets in logs:** passwords and tokens are kept out of the logs, debug output and request logs.
+- **Tests:** about 390 unit and contract tests and 300 integration tests, which start real bots in temporary folders and check
+  every web route with every kind of sign-in, the websockets, the database stores, the console commands, and the startup and
+  shutdown order. Upstream has no tests.
+- **Fixes:** a number of upstream bugs are fixed here, among them `!blacklist add` and `remove`, `!notice addgame`, the VIP flag
+  being set backwards, refreshed tokens not being saved after a save on the OAuth page, and console setup commands losing their
+  answers.
 
-## Installation
-### Quick Start
-- Download the [Latest Release](https://github.com/PhantomBot/PhantomBot/releases/latest) for your platform
-  - Please note that macOS on Apple Silicon should use the **arm64-apple_silicon** package
-- Extract the release to the installation location of your choice
-- Linux / macOS: Apply execute permissions to the launchers
-  - Execute `chmod +x launch.sh` in a terminal
-  - If you plan to setup the bot as a background service later, execute `chmod +x launch-service.sh` in a terminal
-- Launch the launcher script
-  - Windows: Double-click, or execute from a terminal, `launch.bat` or `launch.ps1`
-  - Linux / macOS: Execute `./launch.sh` in a terminal
-- Open the bots web panel
-  - Default URL when accessing locally is: http://localhost:25000
-  - If accessing remotely, configure your firewall/port forwarding as needed to allow access to port 25000
-  - It is normal for the browser to give a security warning, as we use self-signed SSL certificates by default
-- Click **Bot Setup and OAuth**
-- When the login page appears, look in your terminal window for the auto-generated username and password
-- Fill in the name of the Twitch channel to join
-  - Optionally, also expand the **Panel Login** section and set a new username and password for the admin user
-- Click the floating **Save Configuration** button near the bottom-left to save the changes
-- Click the **OAuth Setup** link at the top of the page
-- Follow instructions to setup OAuth
-  - Remember to perform both the **Bot OAuth** (Set user that the bot will post as) and the **Broadcaster OAuth** (Authorization for using the Twitch API)
-- Enjoy!
-  - More documentation can be found in our [guides](https://phantombot.dev/guides/)
-  - Support is available through our [Discord](https://discord.gg/YKvMd78)
-    - Please, no private DMs or @mentions (pings)
+## What stays the same
 
-### Closing / Shutting Down the Bot
-To reduce risk of database corruption, please only close / shutdown the bot using the following methods
-- If running in a terminal from `launch.bat`, `launch.ps1`, or `launch.sh`
-  - Type `exit` and then hit _enter_
-  - Press _CTRL+C_
-- If running as a background service with `launch-service.sh`
-  - Send the **SIGTERM** signal with `kill PID`
-- After starting the shutdown process, please wait for the `Bot is Exiting` message to appear
+- The commands, the panel, the overlay and player pages, and every web address.
+- `botlogin.txt` and the database: an existing bot's `config` folder can be used as it is (see below).
+- Every `$` global and event hook that scripts use. Custom scripts keep working unless they name the bot's Java classes through
+  `Packages` or call `instance()`; see [Updating custom scripts](docs/guides/content/developerdocs/scriptmigration.md).
 
-### Installation Guides
-More documentation for installation and setup is available in our guides
-* [Windows](https://phantombot.dev/guides/#guide=content/setupbot/windows)
-* Linux:
-  * [Ubuntu](https://phantombot.dev/guides/#guide=content/setupbot/ubuntu)
-  * [CentOS](https://phantombot.dev/guides/#guide=content/setupbot/centos)
-* [macOS](https://phantombot.dev/guides/#guide=content/setupbot/macos)
+## Performance
+
+Measured against upstream v3.24.7.0 with throwaway bots on the same CPUs:
+
+| | This version | Upstream |
+|---|---|---|
+| Startup | 4.0 s | 3.7 s |
+| Memory, idle | about 250-270 MB | about 170-180 MB |
+| Memory, after a load test | 429-479 MB | 485-568 MB |
+
+Requests per second, as a share of upstream's:
+
+| | 1 client | 16 clients |
+|---|---|---|
+| Pages and scripts with gzip (browsers, OBS) | 0.98-1.03 | 1.03-1.10 |
+| Pages and scripts without gzip | 0.84-0.88 | 0.95-0.99 |
+| `/presence`, `/authcheck` | 0.82-0.86 | 1.05-1.13 |
+| Panel websocket messages | 0.72 | 0.85 |
+
+The single-client difference is a fraction of a millisecond per request: the cost of Spring's web layer, and of running panel
+actions off the web server's I/O thread so that a slow one does not hold up other connections. The first start makes a class data
+sharing archive (`PhantomBot.jsa`) in the background; later starts use it and are about two seconds faster.
+
+## Requirements
+
+The same as upstream PhantomBot. The built bot includes Java runtimes for Windows (x64), macOS (Apple silicon) and Linux (x64,
+ARM 64-bit and ARM 32-bit); other systems, such as Intel Macs and 32-bit Windows, need a
+[Java 17 runtime](https://adoptium.net/temurin/releases?version=17).
+Building it needs a Java 17 JDK; the Gradle wrapper downloads Gradle itself.
+
+## Building and running
+
+```sh
+./gradlew dist          # Windows: gradlew.bat dist
+```
+
+The bot is built into `dist/PhantomBot-custom`. Start it there with `launch.bat` or `launch.ps1` on Windows, or `./launch.sh` on
+Linux and macOS (after `chmod +x launch.sh`). Then open http://localhost:25000, click **Bot Setup and OAuth** and follow the
+[setup guide](https://phantombot.dev/guides/#guide=content/setupbot/windows) as for upstream PhantomBot. To shut the bot down,
+type `exit` in its terminal or press Ctrl+C, and wait for the `Bot is Exiting` message.
+
+`./gradlew distZip` also zips the folder. Build options are given as `-P<name>=<value>`; for example `-Pversion=1.0.0` builds
+into `dist/PhantomBot-1.0.0`.
 
 ### Docker
-PhantomBot publishes official builds to Docker Hub and GitHub Container Registry
-* [DockerHub](https://hub.docker.com/r/gmt2001/phantombot-stable)
-* [GHCR](https://github.com/PhantomBot/PhantomBot/pkgs/container/phantombot)
-* [Docker Compose File](https://github.com/PhantomBot/PhantomBot/blob/master/docker-compose.yml)
 
-## Upgrading PhantomBot
+```sh
+docker build -t phantombot-spring .
+docker run -d --name phantombot -p 25000:25000 -v phantombot_data:/opt/PhantomBot_data phantombot-spring
+```
 
-Detailed upgrade instructions are listed on our [documentation](https://phantombot.dev/guides/#guide=content/setupbot/updatebot).
+The image keeps the bot's data in `/opt/PhantomBot_data`, as the official image does, and makes its class data sharing archive
+while it is built. The `docker-compose.yml` in this repository is upstream's and pulls the official image: to use it, set its
+`image` line to `phantombot-spring` and leave out its `ouroboros` profile, which updates from the official image.
 
-## How can I follow along/contribute?
+### Trying it with an existing bot's data
 
-* Feel free to check out our [Version History](https://github.com/PhantomBot/PhantomBot/releases).
-* If you are a developer, feel free to check out the source and submit pull requests. We provide a [guide](https://github.com/PhantomBot/PhantomBot/blob/master/development-resources/DEVSETUP.md) to setup your development environment.
-* Please don't forget to **watch**, and **star our repo**!
-* A huge thanks goes out to the people who have [already contributed to the project](https://github.com/PhantomBot/PhantomBot/graphs/contributors).
+Use a copy, never the folder or volume of a bot you rely on:
 
-## License
+1. Stop the bot and copy its whole folder (or its Docker volume).
+2. Copy the copied `config` folder into `dist/PhantomBot-custom`, plus `scripts/lang/custom` and any custom scripts you added.
+3. Start this version from `dist/PhantomBot-custom`.
 
-PhantomBot is licensed under the [**GNU General Public License v3 (GPL-3)**](https://www.gnu.org/copyleft/gpl.html).
+Your original bot stays as it was; start it as usual to go back.
+
+## Tests
+
+```sh
+./gradlew test               # unit and contract tests
+./gradlew integrationTest    # starts throwaway bots on free ports, about 10 minutes
+./gradlew check              # both
+```
+
+The integration tests need no Twitch or Discord account; they use made-up credentials and never connect to chat.
+
+## Documentation
+
+The [PhantomBot guides](https://phantombot.dev/guides/) apply to this version too. Pages specific to it:
+
+- [Script API](docs/guides/content/developerdocs/scriptapi.md): the `$` globals and Java classes scripts can use
+- [Updating custom scripts](docs/guides/content/developerdocs/scriptmigration.md): what changed for scripts and addons
+- [Development setup](development-resources/DEVSETUP.md) and [code style](development-resources/CODESTYLE.md)
+
+## Credits and license
+
+PhantomBot is the work of its [contributors](https://github.com/PhantomBot/PhantomBot/graphs/contributors); this repository builds
+on it. Like PhantomBot, it is licensed under the [**GNU General Public License v3 (GPL-3)**](https://www.gnu.org/copyleft/gpl.html).
