@@ -29,18 +29,18 @@ import java.util.concurrent.TimeUnit;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-
-import tv.phantombot.datastore.DataStore;
-import tv.phantombot.scheduling.ExecutorService;
-import tv.phantombot.twitch.TwitchSettings;
-import tv.phantombot.twitch.eventsub.EventSub;
-
-import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
+
+import tv.phantombot.app.StopCoordinator;
+import tv.phantombot.datastore.DataStore;
 import tv.phantombot.event.EventBus;
 import tv.phantombot.event.twitch.follower.TwitchFollowEvent;
 import tv.phantombot.event.twitch.follower.TwitchFollowsInitializedEvent;
+import tv.phantombot.scheduling.ExecutorService;
+import tv.phantombot.twitch.TwitchSettings;
+import tv.phantombot.twitch.eventsub.EventSub;
 import tv.phantombot.twitch.helix.Helix;
 
 /**
@@ -52,9 +52,9 @@ import tv.phantombot.twitch.helix.Helix;
 public final class FollowersCache {
 
     private boolean firstUpdate = true;
-    private final ScheduledFuture<?> update;
-    private final Future<?> fullUpdate;
-    private ScheduledFuture<?> fullUpdateTimeout = null;
+    private volatile ScheduledFuture<?> update;
+    private volatile Future<?> fullUpdate;
+    private volatile ScheduledFuture<?> fullUpdateTimeout = null;
     private int total = 0;
     private boolean killed = false;
     private Map<String, Instant> recent = new ConcurrentHashMap<>();
@@ -63,19 +63,30 @@ public final class FollowersCache {
 
     private final TwitchSettings twitchSettings;
     private final EventBus eventBus;
-    private final ObjectProvider<Helix> helixProvider;
+    private final Helix helix;
     private final DataStore dataStore;
-    private final ObjectProvider<ViewerCache> viewerCacheProvider;
+    private final ViewerCache viewerCache;
+    private final TaskScheduler taskScheduler;
+    private final StopCoordinator stopCoordinator;
 
-    private FollowersCache(TwitchSettings twitchSettings, EventBus eventBus, ObjectProvider<Helix> helixProvider,
-            DataStore dataStore, ObjectProvider<ViewerCache> viewerCacheProvider) {
+    private FollowersCache(TwitchSettings twitchSettings, EventBus eventBus, Helix helix,
+            DataStore dataStore, ViewerCache viewerCache, TaskScheduler taskScheduler,
+            StopCoordinator stopCoordinator) {
         this.twitchSettings = twitchSettings;
         this.eventBus = eventBus;
-        this.helixProvider = helixProvider;
+        this.helix = helix;
         this.dataStore = dataStore;
-        this.viewerCacheProvider = viewerCacheProvider;
+        this.viewerCache = viewerCache;
+        this.taskScheduler = taskScheduler;
+        this.stopCoordinator = stopCoordinator;
+    }
 
-        this.update = ExecutorService.scheduleAtFixedRate(() -> {
+    /**
+     * Starts a full update now and a check for new followers every 30 seconds, and registers the step that stops them. Called
+     * once, when the bot joins its channel
+     */
+    public void start() {
+        this.update = this.taskScheduler.scheduleAtFixedRate(() -> {
             tv.phantombot.console.debug.println("FollowersCache::updateCache");
             try {
                 this.updateCache(false, null, 0);
@@ -88,7 +99,7 @@ public final class FollowersCache {
                     recent.remove(kv.getKey());
                 }
             });
-        }, 30, 30, TimeUnit.SECONDS);
+        }, Instant.now().plusSeconds(30), Duration.ofSeconds(30));
         this.fullUpdate = ExecutorService.submit(() -> {
             tv.phantombot.console.debug.println("FollowersCache::fullUpdateCache");
             try {
@@ -97,15 +108,17 @@ public final class FollowersCache {
                 tv.phantombot.console.err.printStackTrace(ex);
             }
         });
+        this.stopCoordinator.register(StopCoordinator.Step.FOLLOWERS_CACHE, "Terminating the Twitch channel follower cache...",
+                "Kill FollowersCache", this::kill);
     }
 
     private void updateCache(boolean full, String after, int iteration) {
-        if (after != null && this.helixProvider.getObject().remainingRateLimit() < (this.helixProvider.getObject().maxRateLimit() / 2)) {
+        if (after != null && this.helix.remainingRateLimit() < (this.helix.maxRateLimit() / 2)) {
             Mono.delay(Duration.ofSeconds(5)).doFinally((sig) -> this.updateCache(full, after, iteration)).subscribe();
             return;
         }
 
-        this.helixProvider.getObject().getChannelFollowersAsync(null, 100, after).doOnSuccess(jso -> {
+        this.helix.getChannelFollowersAsync(null, 100, after).doOnSuccess(jso -> {
             if (!jso.has("status")) {
                 this.total = jso.optInt("total");
                 JSONArray jsa = jso.getJSONArray("data");
@@ -220,13 +233,13 @@ public final class FollowersCache {
      * @return
      */
     public boolean follows(String loginName) {
-        Viewer user = this.viewerCacheProvider.getObject().getByLogin(loginName);
+        Viewer user = this.viewerCache.getByLogin(loginName);
 
         if (user == null) {
             return false;
         }
 
-        JSONObject jso = this.helixProvider.getObject().getChannelFollowers(user.id(), 1, null);
+        JSONObject jso = this.helix.getChannelFollowers(user.id(), 1, null);
         if (jso != null && !jso.has("status")) {
             JSONArray jsa = jso.getJSONArray("data");
             if (jsa.length() > 0) {
@@ -270,8 +283,12 @@ public final class FollowersCache {
 
     public void kill() {
         this.killed = true;
-        this.update.cancel(false);
-        this.fullUpdate.cancel(false);
+        if (this.update != null) {
+            this.update.cancel(false);
+        }
+        if (this.fullUpdate != null) {
+            this.fullUpdate.cancel(false);
+        }
         if (this.fullUpdateTimeout != null) {
             this.fullUpdateTimeout.cancel(false);
         }

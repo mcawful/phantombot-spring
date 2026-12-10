@@ -16,18 +16,19 @@
  */
 package tv.phantombot.integrations.streamelements;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-
-import tv.phantombot.datastore.DataStore;
-import tv.phantombot.scheduling.ExecutorService;
-
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
+
+import tv.phantombot.app.StopCoordinator;
+import tv.phantombot.datastore.DataStore;
 import tv.phantombot.event.EventBus;
 import tv.phantombot.event.streamelements.donate.StreamElementsDonationEvent;
 import tv.phantombot.event.streamelements.donate.StreamElementsDonationInitializedEvent;
@@ -36,19 +37,32 @@ import tv.phantombot.event.streamelements.donate.StreamElementsDonationInitializ
 public class StreamElementsCache {
 
     private Map<String, JSONObject> cache = new ConcurrentHashMap<>();
-    private ScheduledFuture<?> updateFuture = null;
+    private volatile ScheduledFuture<?> updateFuture = null;
     private boolean firstUpdate = true;
 
     private final EventBus eventBus;
     private final DataStore dataStore;
     private final StreamElementsAPIv2 streamElementsApi;
+    private final TaskScheduler taskScheduler;
+    private final StopCoordinator stopCoordinator;
 
-    private StreamElementsCache(EventBus eventBus, DataStore dataStore, StreamElementsAPIv2 streamElementsApi) {
+    private StreamElementsCache(EventBus eventBus, DataStore dataStore, StreamElementsAPIv2 streamElementsApi, TaskScheduler taskScheduler,
+            StopCoordinator stopCoordinator) {
         this.eventBus = eventBus;
         this.dataStore = dataStore;
         this.streamElementsApi = streamElementsApi;
+        this.taskScheduler = taskScheduler;
+        this.stopCoordinator = stopCoordinator;
+    }
 
-        this.updateFuture = ExecutorService.scheduleAtFixedRate(this::run, 20, 30, TimeUnit.SECONDS);
+    /**
+     * Starts checking for new donations every 30 seconds, after 20 seconds, and registers the step that stops it. Called once,
+     * when the bot joins its channel
+     */
+    public void start() {
+        this.updateFuture = this.taskScheduler.scheduleAtFixedRate(this::run, Instant.now().plusSeconds(20), Duration.ofSeconds(30));
+        this.stopCoordinator.register(StopCoordinator.Step.STREAMELEMENTS_CACHE, "Terminating the StreamElements cache...",
+                "Kill StreamElementsCache", this::kill);
     }
 
     /**

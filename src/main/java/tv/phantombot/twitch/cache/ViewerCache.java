@@ -36,8 +36,6 @@ import tv.phantombot.datastore.DataStore;
 import tv.phantombot.scheduling.ExecutorService;
 
 import net.engio.mbassy.listener.Handler;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
@@ -45,7 +43,6 @@ import tv.phantombot.event.EventBus;
 import tv.phantombot.event.Listener;
 import tv.phantombot.event.irc.channel.IrcChannelUsersUpdateEvent;
 import tv.phantombot.event.irc.message.IrcModerationEvent;
-import tv.phantombot.event.jvm.PropertiesReloadedEvent;
 import tv.phantombot.event.twitch.TwitchUserLoginChangedEvent;
 import tv.phantombot.twitch.TwitchSettings;
 import tv.phantombot.twitch.auth.TwitchValidate;
@@ -57,8 +54,6 @@ import tv.phantombot.twitch.helix.Helix;
  * @author gmt2001
  */
 @Component
-// Created when first used; without @Lazy, Spring Boot creates a bean with @Scheduled methods at startup
-@Lazy
 public final class ViewerCache implements Listener {
     private static final Duration ACTIVE_TIMEOUT = Duration.ofMinutes(5);
     private static final Duration WARN_INTERVAL = Duration.ofMinutes(15);
@@ -67,29 +62,43 @@ public final class ViewerCache implements Listener {
     private Viewer bot;
     private Viewer broadcaster;
     private Instant nextWarn = null;
+    private volatile boolean started = false;
 
     private final TwitchSettings twitchSettings;
     private final EventBus eventBus;
-    private final ObjectProvider<Helix> helixProvider;
+    private final Helix helix;
     private final DataStore dataStore;
-    private final ObjectProvider<TwitchValidate> twitchValidateProvider;
+    private final TwitchValidate twitchValidate;
 
     /**
      * Constructor
      *
      * @param twitchSettings the {@link TwitchSettings}
      * @param eventBus the {@link EventBus}
-     * @param helixProvider provides the {@link Helix}
+     * @param helix the {@link Helix}
      * @param dataStore the {@link DataStore}
-     * @param twitchValidateProvider provides the {@link TwitchValidate}
+     * @param twitchValidate the {@link TwitchValidate}
      */
-    private ViewerCache(TwitchSettings twitchSettings, EventBus eventBus, ObjectProvider<Helix> helixProvider,
-            DataStore dataStore, ObjectProvider<TwitchValidate> twitchValidateProvider) {
+    private ViewerCache(TwitchSettings twitchSettings, EventBus eventBus, Helix helix,
+            DataStore dataStore, TwitchValidate twitchValidate) {
         this.twitchSettings = twitchSettings;
         this.eventBus = eventBus;
-        this.helixProvider = helixProvider;
+        this.helix = helix;
         this.dataStore = dataStore;
-        this.twitchValidateProvider = twitchValidateProvider;
+        this.twitchValidate = twitchValidate;
+    }
+
+    /**
+     * Looks up the bot and broadcaster accounts. Called once the chat token is known to be valid; later calls do nothing
+     */
+    public void start() {
+        synchronized (this) {
+            if (this.started) {
+                return;
+            }
+
+            this.started = true;
+        }
 
         this.updateBroadcasterBot().subscribe();
     }
@@ -109,7 +118,7 @@ public final class ViewerCache implements Listener {
      * @return A {@link Mono} that can be subscribed to
      */
     private Mono<List<Viewer>> updateBroadcasterBot() {
-        return this.lookupAsync(null, List.of(this.twitchValidateProvider.getObject().getChatLogin().toLowerCase(),
+        return this.lookupAsync(null, List.of(this.twitchValidate.getChatLogin().toLowerCase(),
             this.twitchSettings.channel().toLowerCase())).doOnSuccess(viewers -> {
             for (Viewer viewer: viewers) {
                 this.add(viewer.attributes());
@@ -177,11 +186,16 @@ public final class ViewerCache implements Listener {
     }
 
     /**
-     * Updates the list of chatters from the API, at once and then every 2 minutes
+     * Updates the list of chatters from the API every 2 minutes, once the cache is started
      */
     @Scheduled(fixedRate = 2, timeUnit = TimeUnit.MINUTES)
     private void getChatters() {
-        if (!this.twitchValidateProvider.getObject().isAPIValid()) {
+        // Until the bot and broadcaster are known, there is no channel to ask about
+        if (!this.started) {
+            return;
+        }
+
+        if (!this.twitchValidate.isAPIValid()) {
             if (nextWarn == null) {
                 nextWarn = Instant.now().plus(WARN_INTERVAL);
             } else if (nextWarn.isBefore(Instant.now())) {
@@ -190,7 +204,7 @@ public final class ViewerCache implements Listener {
             }
             return;
         }
-        if (!this.twitchValidateProvider.getObject().hasAPIScope("moderator:read:chatters")) {
+        if (!this.twitchValidate.hasAPIScope("moderator:read:chatters")) {
             if (nextWarn == null) {
                 nextWarn = Instant.now().plus(WARN_INTERVAL);
             } else if (nextWarn.isBefore(Instant.now())) {
@@ -204,7 +218,7 @@ public final class ViewerCache implements Listener {
             String cursor = null;
             do {
                 try {
-                    final JSONObject jso = this.helixProvider.getObject().getChattersAsync(1000, cursor).block();
+                    final JSONObject jso = this.helix.getChattersAsync(1000, cursor).block();
                     if (jso != null) {
                         if (!jso.has("error")) {
                             if (jso.has("data") && !jso.isNull("data")) {
@@ -280,13 +294,16 @@ public final class ViewerCache implements Listener {
     }
 
     /**
-     * Updates the broadcaster and bot in the cache if they have changed
-     *
-     * @param event The event to process
+     * Updates the broadcaster and bot in the cache in five seconds if they have changed, once the cache is started; a step of the settings
+     * reload
      */
-    @Handler
-    public void onPropertiesReloadedEvent(PropertiesReloadedEvent event) {
-        ExecutorService.schedule(this::updateBroadcasterBot, 5, TimeUnit.SECONDS);
+    public void updateBroadcasterBotLater() {
+        if (this.started) {
+            // A block, so the Runnable form is used and the lookup is run, not only built
+            ExecutorService.schedule(() -> {
+                this.updateBroadcasterBot().subscribe();
+            }, 5, TimeUnit.SECONDS);
+        }
     }
 
     /**
@@ -344,7 +361,7 @@ public final class ViewerCache implements Listener {
      * @return A {@link Viewer} object; {@code null} if not found
      */
     private Mono<List<Viewer>> lookupAsync(List<String> id, List<String> login) {
-        return this.helixProvider.getObject().getUsersAsync(id, login)
+        return this.helix.getUsersAsync(id, login)
             .map(jso -> {
                 List<Viewer> viewers = new ArrayList<>();
                 if (jso != null && !jso.has("error") && jso.has("data") && !jso.isNull("data")) {
@@ -357,7 +374,7 @@ public final class ViewerCache implements Listener {
                         Viewer viewer = new Viewer(user.getString("id")).login(user.getString("login"))
                             .name(user.isNull("display_name") ? null : user.optString("display_name").replaceAll("\\\\s", " "))
                             .admin(user.getString("type").equals("admin")).staff(user.getString("type").equals("staff"))
-                            .bot(user.getString("login").equals(this.twitchValidateProvider.getObject().getChatLogin().toLowerCase()))
+                            .bot(user.getString("login").equals(this.twitchValidate.getChatLogin().toLowerCase()))
                             .broadcaster(user.getString("login").equals(this.twitchSettings.channel().toLowerCase()));
 
                         viewers.add(viewer);

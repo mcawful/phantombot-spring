@@ -18,22 +18,21 @@
  */
 package tv.phantombot.twitch.emotes;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.Validate;
-
-import tv.phantombot.scheduling.ExecutorService;
-import tv.phantombot.twitch.cache.ViewerCache;
-
-import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
+
+import tv.phantombot.app.StopCoordinator;
 import tv.phantombot.event.EventBus;
 import tv.phantombot.event.emotes.EmotesGetEvent;
+import tv.phantombot.twitch.cache.ViewerCache;
 
 @Component
 public class EmotesCache {
@@ -44,21 +43,25 @@ public class EmotesCache {
     private Instant timeoutExpire = Instant.now();
     private Instant lastFail = Instant.now();
     private int numFail = 0;
-    private final ScheduledFuture<?> update;
+    private volatile ScheduledFuture<?> update;
 
     private final BttvApiV3 bttvApi;
     private final EventBus eventBus;
     private final FrankerFacezApiV1 frankerFacezApi;
     private final SevenTVAPIv3 sevenTvApi;
-    private final ObjectProvider<ViewerCache> viewerCacheProvider;
+    private final ViewerCache viewerCache;
+    private final TaskScheduler taskScheduler;
+    private final StopCoordinator stopCoordinator;
 
     private EmotesCache(BttvApiV3 bttvApi, EventBus eventBus, FrankerFacezApiV1 frankerFacezApi, SevenTVAPIv3 sevenTvApi,
-            ObjectProvider<ViewerCache> viewerCacheProvider) {
+            ViewerCache viewerCache, TaskScheduler taskScheduler, StopCoordinator stopCoordinator) {
         this.bttvApi = bttvApi;
         this.eventBus = eventBus;
         this.frankerFacezApi = frankerFacezApi;
         this.sevenTvApi = sevenTvApi;
-        this.viewerCacheProvider = viewerCacheProvider;
+        this.viewerCache = viewerCache;
+        this.taskScheduler = taskScheduler;
+        this.stopCoordinator = stopCoordinator;
 
         this.emoteProviders = List.of(
                 this.bttvApi,
@@ -66,9 +69,16 @@ public class EmotesCache {
                 this.sevenTvApi
         );
 
-       this.update = ExecutorService.scheduleAtFixedRate(() -> {
-            this.run();
-        }, 0, INTERVAL_MINUTES, TimeUnit.MINUTES);
+    }
+
+    /**
+     * Starts updating the emotes now and every hour, and registers the step that stops it. Called once, when the bot joins its
+     * channel
+     */
+    public void start() {
+        this.update = this.taskScheduler.scheduleAtFixedRate(this::run, Duration.ofMinutes(INTERVAL_MINUTES));
+        this.stopCoordinator.register(StopCoordinator.Step.EMOTES_CACHE, "Terminating the emotes cache...",
+                "Kill EmotesCache", this::kill);
     }
 
     private void checkLastFail() {
@@ -95,7 +105,7 @@ public class EmotesCache {
     private void updateCache() {
         // We know, the broadcaster identity is potentially needed by the emoteProviders, so we do a check here
         // once, so it's not necessary to implement more logic as needed in the providers
-        if (this.viewerCacheProvider.getObject().broadcaster() == null) {
+        if (this.viewerCache.broadcaster() == null) {
             tv.phantombot.console.warn.println("Broadcaster is not in Viewer Cache. Skipping emote cache update");
             return;
         }
@@ -139,7 +149,9 @@ public class EmotesCache {
      * Stops the hourly update
      */
     public void kill() {
-        this.update.cancel(false);
+        if (this.update != null) {
+            this.update.cancel(false);
+        }
     }
 
     /**

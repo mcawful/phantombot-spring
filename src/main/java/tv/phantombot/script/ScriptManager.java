@@ -21,8 +21,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
-import org.springframework.beans.BeansException;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import tv.phantombot.app.RuntimeFlags;
@@ -34,15 +32,15 @@ import tv.phantombot.app.RuntimeFlags;
 public class ScriptManager {
 
     private final Map<String, Script> scripts = new HashMap<>();
-    private final ObjectProvider<ScriptFileWatcher> scriptFileWatcherProvider;
+    private final ScriptFileWatcher scriptFileWatcher;
 
     /**
      * Constructor
      *
-     * @param scriptFileWatcherProvider provides the {@link ScriptFileWatcher}, which reloads changed scripts when {@code reloadscripts} is on
+     * @param scriptFileWatcher the {@link ScriptFileWatcher}, which reloads changed scripts when {@code reloadscripts} is on
      */
-    ScriptManager(ObjectProvider<ScriptFileWatcher> scriptFileWatcherProvider) {
-        this.scriptFileWatcherProvider = scriptFileWatcherProvider;
+    ScriptManager(ScriptFileWatcher scriptFileWatcher) {
+        this.scriptFileWatcher = scriptFileWatcher;
     }
 
     /**
@@ -58,11 +56,7 @@ public class ScriptManager {
         Script script = new Script(scriptFile, fileName);
 
         if (RuntimeFlags.isReloadScripts()) {
-            try {
-                this.scriptFileWatcherProvider.getObject().addScript(script);
-            } catch (BeansException ex) {
-                tv.phantombot.console.err.printStackTrace(ex);
-            }
+            this.scriptFileWatcher.addScript(script);
         }
 
         scripts.put(scriptFile.toPath().toString(), script);

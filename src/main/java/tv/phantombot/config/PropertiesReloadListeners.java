@@ -16,7 +16,6 @@
  */
 package tv.phantombot.config;
 
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
@@ -25,8 +24,10 @@ import tv.phantombot.web.WebSettings;
 import tv.phantombot.web.panel.PanelLoginBootstrap;
 import tv.phantombot.web.passkeys.PasskeyService;
 
+import tv.phantombot.console.Logger;
 import tv.phantombot.event.EventBus;
 import tv.phantombot.event.jvm.PropertiesReloadedEvent;
+import tv.phantombot.twitch.cache.ViewerCache;
 import tv.phantombot.twitch.helix.Helix;
 
 /**
@@ -39,30 +40,37 @@ import tv.phantombot.twitch.helix.Helix;
 final class PropertiesReloadListeners {
 
     private final CaselessProperties caselessProperties;
-    private final ObjectProvider<PanelLoginBootstrap> panelLoginBootstrapProvider;
-    private final ObjectProvider<Helix> helixProvider;
+    private final PanelLoginBootstrap panelLoginBootstrap;
+    private final Helix helix;
     private final EventBus eventBus;
     private final PasskeyService passkeyService;
     private final WebSettings webSettings;
+    private final Logger logger;
+    private final ViewerCache viewerCache;
 
     /**
      * Constructor
      *
      * @param caselessProperties the bot's properties
-     * @param panelLoginBootstrapProvider checks the panel login
-     * @param helixProvider the Twitch API client
+     * @param panelLoginBootstrap checks the panel login
+     * @param helix the Twitch API client
      * @param eventBus the event bus of the scripts
      * @param passkeyService prints the setup link of the main login
      * @param webSettings tells whether the web server was started
+     * @param logger the log, whose time zone is read again
+     * @param viewerCache the viewer cache, which looks up the bot and broadcaster again
      */
-    PropertiesReloadListeners(CaselessProperties caselessProperties, ObjectProvider<PanelLoginBootstrap> panelLoginBootstrapProvider,
-            ObjectProvider<Helix> helixProvider, EventBus eventBus, PasskeyService passkeyService, WebSettings webSettings) {
+    PropertiesReloadListeners(CaselessProperties caselessProperties, PanelLoginBootstrap panelLoginBootstrap,
+            Helix helix, EventBus eventBus, PasskeyService passkeyService, WebSettings webSettings, Logger logger,
+            ViewerCache viewerCache) {
         this.caselessProperties = caselessProperties;
-        this.panelLoginBootstrapProvider = panelLoginBootstrapProvider;
-        this.helixProvider = helixProvider;
+        this.panelLoginBootstrap = panelLoginBootstrap;
+        this.helix = helix;
         this.eventBus = eventBus;
         this.passkeyService = passkeyService;
         this.webSettings = webSettings;
+        this.logger = logger;
+        this.viewerCache = viewerCache;
     }
 
     /**
@@ -74,7 +82,7 @@ final class PropertiesReloadListeners {
     @Order(100)
     public void checkPanelLogin(BotPropertiesStoredEvent event) {
         tv.phantombot.console.debug.println("Check Panel Login");
-        this.panelLoginBootstrapProvider.getObject().checkPanelLogin();
+        this.panelLoginBootstrap.checkPanelLogin();
     }
 
     /**
@@ -99,11 +107,33 @@ final class PropertiesReloadListeners {
     @Order(400)
     public void setOAuth(BotPropertiesStoredEvent event) {
         tv.phantombot.console.debug.println("Set OAuth");
-        this.helixProvider.getObject().setOAuth(this.caselessProperties.getProperty("apioauth", ""));
+        this.helix.setOAuth(this.caselessProperties.getProperty("apioauth", ""));
     }
 
     /**
-     * Tells the event bus listeners and the scripts that the properties were reloaded
+     * Reads the time zone of the log again
+     *
+     * @param event the event
+     */
+    @EventListener
+    @Order(500)
+    public void updateLogTimeZone(BotPropertiesStoredEvent event) {
+        this.logger.updateTimeZone();
+    }
+
+    /**
+     * Looks up the bot and broadcaster again, if the viewer cache is running
+     *
+     * @param event the event
+     */
+    @EventListener
+    @Order(600)
+    public void updateBroadcasterBot(BotPropertiesStoredEvent event) {
+        this.viewerCache.updateBroadcasterBotLater();
+    }
+
+    /**
+     * Tells the scripts (the {@code propertiesReloaded} hook) that the properties were reloaded
      *
      * @param event the event
      */

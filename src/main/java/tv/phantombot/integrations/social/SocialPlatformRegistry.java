@@ -23,24 +23,23 @@ import java.util.Map;
 
 import tv.phantombot.integrations.social.bluesky.BlueskyPlatform;
 
-import net.engio.mbassy.listener.Handler;
 import org.springframework.stereotype.Component;
 import tv.phantombot.app.StopCoordinator;
-import tv.phantombot.event.Listener;
 import tv.phantombot.event.webpanel.websocket.WebPanelSocketUpdateEvent;
 import tv.phantombot.web.panel.PanelBroadcaster;
+import tv.phantombot.web.panel.PanelScriptEndpoint;
 
 /**
  * The social media platforms known to the bot
  * <p>
  * Exposed to scripts as {@code $.socialPlatforms}. Also answers the panel's requests to link and unlink an account, sent with
  * {@code socket.wsEvent(id, 'SocialPlatforms.java', null, ['link', platformId, account, secret, service], callback, true)} or
- * {@code ['unlink', platformId]}. Only the panel's config users may send them (see {@code PanelUserHandler}).
+ * {@code ['unlink', platformId]}. Only the panel's config users may send them (see {@code PanelPermissionService}).
  *
  * @author mcawful
  */
 @Component
-public final class SocialPlatformRegistry implements Listener {
+public final class SocialPlatformRegistry implements PanelScriptEndpoint {
 
     /**
      * The script name the panel sends link and unlink requests to
@@ -84,16 +83,20 @@ public final class SocialPlatformRegistry implements Listener {
     }
 
     /**
+     * {@inheritDoc}
+     */
+    @Override
+    public String script() {
+        return PANEL_SCRIPT;
+    }
+
+    /**
      * Handles the panel's link and unlink requests
      *
-     * @param event the event
+     * @param event the request
      */
-    @Handler
-    public void onWebPanelSocketUpdateEvent(WebPanelSocketUpdateEvent event) {
-        if (!event.getScript().equalsIgnoreCase(PANEL_SCRIPT)) {
-            return;
-        }
-
+    @Override
+    public void handle(WebPanelSocketUpdateEvent event) {
         String[] args = event.getArgs();
         SocialPlatform platform = args.length > 1 ? this.get(args[1]) : null;
         Map<String, Object> reply = new HashMap<>();

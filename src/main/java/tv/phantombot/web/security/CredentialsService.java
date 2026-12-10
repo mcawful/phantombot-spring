@@ -16,10 +16,9 @@
  */
 package tv.phantombot.web.security;
 
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.annotation.Order;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
 
 import tv.phantombot.util.RandomStrings;
 import tv.phantombot.util.crypto.Digest;
@@ -34,7 +33,7 @@ import tv.phantombot.web.panel.user.ConfigLogins;
  *
  * @author mcawful
  */
-@Component
+@Service
 public final class CredentialsService {
 
     /**
@@ -50,7 +49,7 @@ public final class CredentialsService {
      */
     private static final int BROADCASTER_TOKEN_LENGTH = 40;
     private final CaselessProperties caselessProperties;
-    private final ObjectProvider<ConfigLogins> configLoginsProvider;
+    private final ConfigLogins configLogins;
     /**
      * The sign-in values as they are now
      */
@@ -93,11 +92,11 @@ public final class CredentialsService {
      * Constructor
      *
      * @param caselessProperties the bot's properties
-     * @param configLoginsProvider the panel logins from botlogin.txt
+     * @param configLogins the panel logins from botlogin.txt
      */
-    CredentialsService(CaselessProperties caselessProperties, ObjectProvider<ConfigLogins> configLoginsProvider) {
+    CredentialsService(CaselessProperties caselessProperties, ConfigLogins configLogins) {
         this.caselessProperties = caselessProperties;
-        this.configLoginsProvider = configLoginsProvider;
+        this.configLogins = configLogins;
         this.current = this.build();
         this.rotateSetupToken(false);
         this.rotateBroadcasterToken(LOGIN_URI);
@@ -113,10 +112,6 @@ public final class CredentialsService {
         String panelPassword = ConfigLogins.panelPassword(this.caselessProperties);
         // The chat login, without oauth:, is the API password; with no chat login, or an empty one, no password is accepted
         String oauth = this.caselessProperties.getProperty("oauth", "").replace("oauth:", "");
-        if (panelUser.contains(":")) {
-            throw new IllegalArgumentException("Illegal paneluser, it must not contain a colon");
-        }
-
         return new Snapshot(this.caselessProperties.getProperty("webauth"), this.caselessProperties.getProperty("webauthro"),
                 this.caselessProperties.getProperty("ytauth"), this.caselessProperties.getProperty("ytauthro"),
                 panelUser, Digest.sha256(panelPassword), oauth.isBlank() ? null : oauth);
@@ -132,7 +127,17 @@ public final class CredentialsService {
     @Order(50)
     public void onPropertiesStored(BotPropertiesStoredEvent event) {
         tv.phantombot.console.debug.println("Reload credentials");
-        this.configLoginsProvider.getObject().rebuild();
+        this.reload();
+    }
+
+    /**
+     * Rebuilds the config users and the snapshot from the properties as they are now
+     * <p>
+     * The web server calls this before it starts, since the tokens refreshed while the bot starts are stored without the event
+     * that runs {@link #onPropertiesStored(BotPropertiesStoredEvent)}
+     */
+    public void reload() {
+        this.configLogins.rebuild();
         this.rebuild();
     }
 

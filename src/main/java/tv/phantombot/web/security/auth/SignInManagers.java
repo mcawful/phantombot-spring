@@ -16,7 +16,6 @@
  */
 package tv.phantombot.web.security.auth;
 
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpHeaders;
 import org.springframework.security.authentication.ReactiveAuthenticationManager;
 import org.springframework.security.authentication.ReactiveAuthenticationManagerResolver;
@@ -49,21 +48,21 @@ import tv.phantombot.web.server.PbHttpException;
 @Component
 public final class SignInManagers {
 
-    private final ObjectProvider<CredentialsService> credentialsProvider;
-    private final ObjectProvider<PanelSignInService> signInProvider;
+    private final CredentialsService credentials;
+    private final PanelSignInService signIn;
     private final WebSettings webSettings;
 
     /**
      * Constructor
      *
-     * @param credentialsProvider provides the setup and broadcaster tokens
-     * @param signInProvider provides the sign-in checks
+     * @param credentials the setup and broadcaster tokens
+     * @param signIn the sign-in checks
      * @param webSettings the web server's settings, for {@code allowpanelusertosetup}
      */
-    SignInManagers(ObjectProvider<CredentialsService> credentialsProvider, ObjectProvider<PanelSignInService> signInProvider,
+    SignInManagers(CredentialsService credentials, PanelSignInService signIn,
             WebSettings webSettings) {
-        this.credentialsProvider = credentialsProvider;
-        this.signInProvider = signInProvider;
+        this.credentials = credentials;
+        this.signIn = signIn;
         this.webSettings = webSettings;
     }
 
@@ -73,7 +72,7 @@ public final class SignInManagers {
      * @return the manager
      */
     public ReactiveAuthenticationManager panel() {
-        return manager(request -> this.signIn().panel(request.headers(), request.requestUri()));
+        return manager(request -> this.signIn.panel(request.headers(), request.requestUri()));
     }
 
     /**
@@ -82,7 +81,7 @@ public final class SignInManagers {
      * @return the manager
      */
     public ReactiveAuthenticationManager api() {
-        return manager(request -> this.signIn().api(request.headers(), new QueryStringDecoder(request.requestUri()).parameters()), false);
+        return manager(request -> this.signIn.api(request.headers(), new QueryStringDecoder(request.requestUri()).parameters()), false);
     }
 
     /**
@@ -95,20 +94,19 @@ public final class SignInManagers {
      */
     public ReactiveAuthenticationManager setup() {
         return manager(request -> {
-            PanelSignInService signIn = this.signIn();
             HttpHeaders headers = request.headers();
-            LoginToken token = this.credentialsProvider.getObject().setupToken();
-            PanelPrincipal panelLogin = signIn.mainLogin(headers);
+            LoginToken token = this.credentials.setupToken();
+            PanelPrincipal panelLogin = this.signIn.mainLogin(headers);
 
             if (panelLogin == null) {
-                panelLogin = signIn.mainLoginSession(headers);
+                panelLogin = this.signIn.mainLoginSession(headers);
             }
 
             if (panelLogin != null && this.webSettings.allowPanelUserToSetup()) {
                 return panelLogin;
             }
 
-            PanelPrincipal setupToken = signIn.setupToken(headers, token);
+            PanelPrincipal setupToken = this.signIn.setupToken(headers, token);
 
             if (setupToken != null) {
                 return setupToken;
@@ -126,8 +124,8 @@ public final class SignInManagers {
      */
     public ReactiveAuthenticationManagerResolver<ServerWebExchange> oauth() {
         ReactiveAuthenticationManager broadcaster = manager(request -> {
-            LoginToken token = this.credentialsProvider.getObject().broadcasterToken();
-            PanelPrincipal principal = this.signIn().broadcasterToken(request.headers(), token);
+            LoginToken token = this.credentials.broadcasterToken();
+            PanelPrincipal principal = this.signIn.broadcasterToken(request.headers(), token);
 
             if (principal == null) {
                 throw new SignInRefusedException(token.loginUri(), false);
@@ -136,27 +134,17 @@ public final class SignInManagers {
             return principal;
         });
         ReactiveAuthenticationManager oauth = manager(request -> {
-            PanelSignInService signIn = this.signIn();
             HttpHeaders headers = request.headers();
-            PanelPrincipal principal = signIn.setupToken(headers, this.credentialsProvider.getObject().setupToken());
+            PanelPrincipal principal = this.signIn.setupToken(headers, this.credentials.setupToken());
 
             if (principal == null) {
-                principal = signIn.mainLoginSession(headers);
+                principal = this.signIn.mainLoginSession(headers);
             }
 
-            return principal != null ? principal : signIn.mainLogin(headers);
+            return principal != null ? principal : this.signIn.mainLogin(headers);
         });
 
         return exchange -> Mono.just(HttpServerPageHandler.rawUri(exchange).startsWith("/oauth/broadcaster") ? broadcaster : oauth);
-    }
-
-    /**
-     * Gets the sign-in checks
-     *
-     * @return the service
-     */
-    private PanelSignInService signIn() {
-        return this.signInProvider.getObject();
     }
 
     /**

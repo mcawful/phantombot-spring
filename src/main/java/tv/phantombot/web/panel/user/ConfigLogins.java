@@ -27,8 +27,8 @@ import tv.phantombot.util.crypto.Digest;
 
 /**
  * The panel logins from botlogin.txt: the main login {@code <paneluser>}, and {@code <paneluser>_RO}, {@code _YT} and
- * {@code _YT_RO}, which only their tokens sign in as. They are built when first needed, after the panel password is
- * set at startup, and again when the settings are saved
+ * {@code _YT_RO}, which only their tokens sign in as. They are built when the bean is created, again just before the web
+ * server starts, and whenever the settings are saved (including the panel password the bot makes at its first start)
  *
  * @author Sartharon
  * @author gmt2001
@@ -119,17 +119,18 @@ public final class ConfigLogins {
 
     /**
      * The name of the main panel login from botlogin.txt; the other three add a suffix to it. Reads the settings only, so it works before
-     * the application context exists
+     * the application context exists. A colon, which a Basic login can not carry, is left out; {@link
+     * tv.phantombot.web.panel.PanelLoginBootstrap#checkPanelLogin()} saves the name without it
      *
      * @param caselessProperties the settings
-     * @return paneluser
+     * @return paneluser, without colons
      */
     public static String panelUser(CaselessProperties caselessProperties) {
         /**
          * @botproperty paneluser - The username to login to the panel. Default `panel`
          * @botpropertycatsort paneluser 20 40 Panel Login
          */
-        return caselessProperties.getProperty("paneluser", "panel");
+        return caselessProperties.getProperty("paneluser", "panel").replace(":", "");
     }
 
     /**

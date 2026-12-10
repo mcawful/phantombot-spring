@@ -19,9 +19,8 @@ package tv.phantombot.app;
 import java.util.concurrent.TimeUnit;
 
 import org.json.JSONException;
-import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
 
 import tv.phantombot.RepoVersion;
 import tv.phantombot.datastore.DataStore;
@@ -35,13 +34,11 @@ import tv.phantombot.web.WebSettings;
  * Checks once a day for a newer release, or a newer nightly build on a nightly bot, prints it in the console and records it
  * for the panel
  * <p>
- * The first check runs when the bean is created. Edge and custom builds are not checked
+ * The first check runs once the bot has started. Edge and custom builds are not checked
  *
  * @author mcawful
  */
-@Component
-// Created when first used; without @Lazy, Spring Boot creates a bean with @Scheduled methods at startup
-@Lazy
+@Service
 public final class UpdateCheckService {
 
     private final DataStore dataStore;
@@ -59,7 +56,7 @@ public final class UpdateCheckService {
     }
 
     /**
-     * Checks for a newer version, when the bean is created and then every 24 hours
+     * Checks for a newer version, once the bot has started and then every 24 hours
      */
     @Scheduled(fixedRate = 24, timeUnit = TimeUnit.HOURS)
     private void check() {

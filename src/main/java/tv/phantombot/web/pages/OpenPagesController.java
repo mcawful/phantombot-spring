@@ -30,10 +30,9 @@ import java.util.Map;
 import java.util.Objects;
 
 import org.apache.commons.text.StringEscapeUtils;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Controller;
 import org.springframework.web.server.ServerWebExchange;
 
 import tv.phantombot.util.Reflect;
@@ -56,7 +55,7 @@ import reactor.core.publisher.Mono;
  *
  * @author gmt2001
  */
-@Component
+@Controller
 public class OpenPagesController implements WebController {
 
     /**
@@ -83,19 +82,19 @@ public class OpenPagesController implements WebController {
     /**
      * Tells if the server uses TLS
      */
-    private final ObjectProvider<HTTPWSServer> serverProvider;
+    private final HTTPWSServer server;
 
     /**
      * Constructor
      *
      * @param passkeyEndpoint answers the passkey requests of the login page
      * @param staticFiles finds and checks the files
-     * @param serverProvider tells if the server uses TLS
+     * @param server tells if the server uses TLS
      */
-    public OpenPagesController(PasskeyHttpEndpoint passkeyEndpoint, StaticFiles staticFiles, ObjectProvider<HTTPWSServer> serverProvider) {
+    public OpenPagesController(PasskeyHttpEndpoint passkeyEndpoint, StaticFiles staticFiles, HTTPWSServer server) {
         this.passkeyEndpoint = passkeyEndpoint;
         this.staticFiles = staticFiles;
-        this.serverProvider = serverProvider;
+        this.server = server;
     }
 
     /**
@@ -145,7 +144,7 @@ public class OpenPagesController implements WebController {
         }
 
         if (uri.startsWith(SSLCHECK)) {
-            boolean isSsl = this.serverProvider.getObject().isSsl();
+            boolean isSsl = this.server.isSsl();
             if (headers.containsHeader(HTTPWSServer.HEADER_X_FORWARDED_HOST) || headers.containsHeader(HTTPWSServer.HEADER_CF_RAY)) {
                 isSsl = true;
             }
@@ -155,7 +154,7 @@ public class OpenPagesController implements WebController {
         }
 
         if (uri.startsWith(PASSKEYCHECK)) {
-            boolean isSsl = this.serverProvider.getObject().isSsl();
+            boolean isSsl = this.server.isSsl();
             if (headers.containsHeader(HTTPWSServer.HEADER_X_FORWARDED_HOST) || headers.containsHeader(HTTPWSServer.HEADER_CF_RAY)) {
                 isSsl = true;
             }
@@ -165,7 +164,7 @@ public class OpenPagesController implements WebController {
             boolean isLocalhost = (host == null ? "" : host).replaceFirst(":\\d*$", "").equalsIgnoreCase("localhost");
             boolean isProxied = headers.containsHeader(HTTPWSServer.HEADER_X_FORWARDED_HOST) || headers.containsHeader(HTTPWSServer.HEADER_CF_RAY);
 
-            boolean allowpasskey = (isSsl || isLocalhost) && (!this.serverProvider.getObject().isAutoSsl() || isProxied);
+            boolean allowpasskey = (isSsl || isLocalhost) && (!this.server.isAutoSsl() || isProxied);
 
             tv.phantombot.console.debug.println("200 " + method + ": " + HttpServerPageHandler.decodedPath(exchange));
             return HttpServerPageHandler.sendHttpResponse(exchange, HttpResponseStatus.OK, (allowpasskey ? "true" : "false").getBytes(), null, allowOrigin(headers));
@@ -199,11 +198,11 @@ public class OpenPagesController implements WebController {
             HttpHeaders cookieHeaders = new HttpHeaders();
 
             if (uri.contains("logout=true")) {
-                cookieHeaders.add(HttpHeaders.SET_COOKIE, "panellogin=" + (this.serverProvider.getObject().isSsl() ? "; Secure" : "")
+                cookieHeaders.add(HttpHeaders.SET_COOKIE, "panellogin=" + (this.server.isSsl() ? "; Secure" : "")
                         + sameSite + "; HttpOnly; expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/");
             } else if (isPost) {
                 cookieHeaders.add(HttpHeaders.SET_COOKIE, "panellogin=" + new String(Base64.getEncoder().encode((user + ":" + pass).getBytes()))
-                        + (this.serverProvider.getObject().isSsl() ? "; Secure" : "") + sameSite + "; HttpOnly; Path=/");
+                        + (this.server.isSsl() ? "; Secure" : "") + sameSite + "; HttpOnly; Path=/");
             }
 
             if (kickback.isBlank()) {

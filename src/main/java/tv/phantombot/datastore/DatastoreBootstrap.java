@@ -27,61 +27,36 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.stereotype.Component;
 import org.sqlite.SQLiteDataSource;
 
 import tv.phantombot.config.CaselessProperties;
 import tv.phantombot.config.CaselessProperties.Transaction;
-import tv.phantombot.datastore2.Datastore2;
 
 /**
- * Opens the database when the bot starts
+ * Finds the SQLite database of a bot set up before the {@code datastore} setting existed, for the datastore bean
  *
  * @author mcawful
  */
-@Component
 public final class DatastoreBootstrap {
 
-    private final CaselessProperties caselessProperties;
-    private final DatastoreSettings datastoreSettings;
-    private final ObjectProvider<Datastore2> datastore2Provider;
-    private final ObjectProvider<SchemaInitializer> schemaInitializerProvider;
-
-    /**
-     * Constructor
-     *
-     * @param caselessProperties the {@link CaselessProperties}
-     * @param datastoreSettings the {@link DatastoreSettings}
-     * @param datastore2Provider loads the datastore
-     * @param schemaInitializerProvider creates the tables of the bot
-     */
-    DatastoreBootstrap(CaselessProperties caselessProperties, DatastoreSettings datastoreSettings,
-            ObjectProvider<Datastore2> datastore2Provider, ObjectProvider<SchemaInitializer> schemaInitializerProvider) {
-        this.caselessProperties = caselessProperties;
-        this.datastoreSettings = datastoreSettings;
-        this.datastore2Provider = datastore2Provider;
-        this.schemaInitializerProvider = schemaInitializerProvider;
+    private DatastoreBootstrap() {
     }
 
     /**
-     * Opens the database and creates the tables of the bot that are missing
-     * <p>
-     * A bot with no {@code datastore} set and an old SQLite database with tables in it is switched to {@code SQLiteStore2} first
+     * Switches a bot with no {@code datastore} set and an old SQLite database with tables in it to {@code SQLiteStore2}. The
+     * datastore bean calls this before it loads the datastore
+     *
+     * @param caselessProperties the {@link CaselessProperties}
+     * @param datastoreSettings the {@link DatastoreSettings}
      */
-    public void init() {
-        if (!this.datastoreSettings.hasDatastore()
-            && hasOldSqliteTables(Paths.get("."), this.caselessProperties.getProperty("datastoreconfig", ""))) {
+    public static void switchOldSqliteBot(CaselessProperties caselessProperties, DatastoreSettings datastoreSettings) {
+        if (!datastoreSettings.hasDatastore()
+            && hasOldSqliteTables(Paths.get("."), caselessProperties.getProperty("datastoreconfig", ""))) {
             tv.phantombot.console.debug.println("Switch to SQLiteStore2");
-            Transaction t = this.caselessProperties.startTransaction(CaselessProperties.Transaction.PRIORITY_MAX);
+            Transaction t = caselessProperties.startTransaction(CaselessProperties.Transaction.PRIORITY_MAX);
             t.setProperty("datastore", "SQLiteStore2");
             t.commit();
         }
-
-        /* Load the datastore */
-        tv.phantombot.console.debug.println("Init Datastore2");
-        this.datastore2Provider.getObject();
-        this.schemaInitializerProvider.getObject();
     }
 
     /**

@@ -24,31 +24,23 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 import tv.phantombot.app.BotExit;
-import tv.phantombot.app.BotInfo;
 import tv.phantombot.app.BotState;
 import tv.phantombot.app.ClassDataArchiveService;
 import tv.phantombot.app.DebugSettings;
 import tv.phantombot.app.PhantomBotApplication;
 import tv.phantombot.app.PidFileService;
-import tv.phantombot.app.RestartRunner;
 import tv.phantombot.app.RuntimeFlags;
 import tv.phantombot.app.StopCoordinator;
 import tv.phantombot.app.StopCoordinator.Step;
-import tv.phantombot.app.UncaughtExceptionHandler;
-import tv.phantombot.app.UpdateCheckService;
 import tv.phantombot.config.CaselessCommandLineArguments;
 import tv.phantombot.config.CaselessProperties;
 import tv.phantombot.config.ConfigurationManager;
-import tv.phantombot.console.ConsoleEventHandler;
 import tv.phantombot.console.ConsoleInputStarter;
-import tv.phantombot.console.LoggingSetup;
 import tv.phantombot.datastore.DatabaseBackupService;
-import tv.phantombot.datastore.DatastoreBootstrap;
 import tv.phantombot.datastore2.Datastore2;
 import tv.phantombot.discord.DiscordAPI;
 import tv.phantombot.event.EventBus;
@@ -56,12 +48,9 @@ import tv.phantombot.event.jvm.PropertiesLoadedEvent;
 import tv.phantombot.event.jvm.ShutdownEvent;
 import tv.phantombot.integrations.youtube.YouTubeAPIv3;
 import tv.phantombot.scheduling.ExecutorService;
-import tv.phantombot.script.CommandDispatcher;
 import tv.phantombot.script.ScriptBootstrap;
-import tv.phantombot.script.ScriptEventManager;
 import tv.phantombot.script.ScriptSettings;
 import tv.phantombot.twitch.BotIdentity;
-import tv.phantombot.twitch.ChannelJoinService;
 import tv.phantombot.twitch.auth.TwitchAuthService;
 import tv.phantombot.twitch.auth.TwitchValidate;
 import tv.phantombot.twitch.tmi.ChatConnectionService;
@@ -75,6 +64,10 @@ import tv.phantombot.web.panel.user.ConfigLogins;
 /**
  * Starts and stops the bot: calls the services that start each part in order, retries the chat connection until the
  * channel and the tokens are set, and runs the stop steps at exit
+ * <p>
+ * The startup is one ordered method rather than Spring lifecycle phases, because many of its steps are conditional, delayed,
+ * retried or wait for an event (the chat token check, the channel join). The stop order lives in {@link StopCoordinator}, so it
+ * does not depend on the order in which Spring creates the beans
  */
 @Component
 public final class PhantomBot implements SmartLifecycle {
@@ -93,126 +86,69 @@ public final class PhantomBot implements SmartLifecycle {
         tv.phantombot.console.out.println(message);
     }
 
-    /**
-     * Tells which beans exist already, so the exit message does not create one
-     */
-    private final ConfigurableListableBeanFactory beanFactory;
     private final BotIdentity botIdentity;
     private final CaselessProperties caselessProperties;
-    /**
-     * Injected so that Spring creates it, and registers it on the event bus, when the bot is created
-     */
-    private final ChannelJoinService channelJoinService;
-    /**
-     * Injected so that Spring creates it, and registers it on the event bus, when the bot is created
-     */
     private final ChatConnectionService chatConnectionService;
     private final ClassDataArchiveService classDataArchiveService;
-    private final CommandDispatcher commandDispatcher;
-    /**
-     * Injected so that Spring creates it, and registers it on the event bus, when the bot is created
-     */
-    private final ConsoleEventHandler consoleEventHandler;
     private final ConsoleInputStarter consoleInputStarter;
     private final DatabaseBackupService databaseBackupService;
-    private final ObjectProvider<Datastore2> datastore2Provider;
-    private final DatastoreBootstrap datastoreBootstrap;
-    private final DebugSettings debugSettings;
+    private final Datastore2 datastore2;
+    // A provider, so DiscordAPI, which is @Lazy, is not created with this bean
     private final ObjectProvider<DiscordAPI> discordApiProvider;
     private final EventBus eventBus;
-    private final LoggingSetup loggingSetup;
     private final PidFileService pidFileService;
-    /**
-     * Injected so that Spring creates it, and registers it on the event bus, when the bot is created
-     */
-    private final RestartRunner restartRunner;
-    /**
-     * Injected so that the step that stops the scripts is registered when the bot is created
-     */
     private final ScriptBootstrap scriptBootstrap;
-    private final ObjectProvider<ScriptEventManager> scriptEventManagerProvider;
     private final StopCoordinator stopCoordinator;
     private final TwitchAuthService twitchAuthService;
-    private final ObjectProvider<TwitchValidate> twitchValidateProvider;
-    private final UncaughtExceptionHandler uncaughtExceptionHandler;
-    private final ObjectProvider<UpdateCheckService> updateCheckServiceProvider;
-    private final ObjectProvider<WebConfigScripts> webConfigScriptsProvider;
+    private final TwitchValidate twitchValidate;
+    private final WebConfigScripts webConfigScripts;
     private final WebSettings webSettings;
-    /**
-     * Injected so that the step that closes the web server is registered when the bot is created
-     */
     private final WebStartup webStartup;
     private final YouTubeAPIv3 youTubeApi;
 
     /**
      * Constructor for PhantomBot object; the bot starts in {@link #start()}
      *
-     * @param beanFactory tells which beans exist already
      * @param botIdentity the {@link BotIdentity}
      * @param caselessProperties the {@link CaselessProperties}
-     * @param channelJoinService the {@link ChannelJoinService}
      * @param chatConnectionService the {@link ChatConnectionService}
      * @param classDataArchiveService the {@link ClassDataArchiveService}
-     * @param commandDispatcher the {@link CommandDispatcher}
-     * @param consoleEventHandler the {@link ConsoleEventHandler}
      * @param consoleInputStarter the {@link ConsoleInputStarter}
      * @param databaseBackupService the {@link DatabaseBackupService}
-     * @param datastore2Provider provides the {@link Datastore2}
-     * @param datastoreBootstrap the {@link DatastoreBootstrap}
-     * @param debugSettings the {@link DebugSettings}
+     * @param datastore2 the {@link Datastore2}
      * @param discordApiProvider provides the {@link DiscordAPI}
      * @param eventBus the {@link EventBus}
-     * @param loggingSetup the {@link LoggingSetup}
      * @param pidFileService the {@link PidFileService}
-     * @param restartRunner the {@link RestartRunner}
      * @param scriptBootstrap the {@link ScriptBootstrap}
-     * @param scriptEventManagerProvider provides the {@link ScriptEventManager}
      * @param stopCoordinator the {@link StopCoordinator}
      * @param twitchAuthService the {@link TwitchAuthService}
-     * @param twitchValidateProvider provides the {@link TwitchValidate}
-     * @param uncaughtExceptionHandler the {@link UncaughtExceptionHandler}
-     * @param updateCheckServiceProvider provides the {@link UpdateCheckService}
-     * @param webConfigScriptsProvider provides the {@link WebConfigScripts}
+     * @param twitchValidate the {@link TwitchValidate}
+     * @param webConfigScripts the {@link WebConfigScripts}
      * @param webSettings the web server's settings
      * @param webStartup the {@link WebStartup}
      * @param youTubeApi the {@link YouTubeAPIv3}
      */
-    PhantomBot(ConfigurableListableBeanFactory beanFactory, BotIdentity botIdentity, CaselessProperties caselessProperties, ChannelJoinService channelJoinService,
-            ChatConnectionService chatConnectionService, ClassDataArchiveService classDataArchiveService, CommandDispatcher commandDispatcher,
-            ConsoleEventHandler consoleEventHandler, ConsoleInputStarter consoleInputStarter,
-            DatabaseBackupService databaseBackupService, ObjectProvider<Datastore2> datastore2Provider, DatastoreBootstrap datastoreBootstrap,
-            DebugSettings debugSettings, ObjectProvider<DiscordAPI> discordApiProvider, EventBus eventBus, LoggingSetup loggingSetup,
-            PidFileService pidFileService, RestartRunner restartRunner, ScriptBootstrap scriptBootstrap,
-            ObjectProvider<ScriptEventManager> scriptEventManagerProvider, StopCoordinator stopCoordinator, TwitchAuthService twitchAuthService,
-            ObjectProvider<TwitchValidate> twitchValidateProvider, UncaughtExceptionHandler uncaughtExceptionHandler,
-            ObjectProvider<UpdateCheckService> updateCheckServiceProvider, ObjectProvider<WebConfigScripts> webConfigScriptsProvider,
-            WebSettings webSettings, WebStartup webStartup, YouTubeAPIv3 youTubeApi) {
-        this.beanFactory = beanFactory;
+    PhantomBot(BotIdentity botIdentity, CaselessProperties caselessProperties, ChatConnectionService chatConnectionService,
+            ClassDataArchiveService classDataArchiveService, ConsoleInputStarter consoleInputStarter,
+            DatabaseBackupService databaseBackupService, Datastore2 datastore2, ObjectProvider<DiscordAPI> discordApiProvider,
+            EventBus eventBus, PidFileService pidFileService, ScriptBootstrap scriptBootstrap, StopCoordinator stopCoordinator,
+            TwitchAuthService twitchAuthService, TwitchValidate twitchValidate, WebConfigScripts webConfigScripts, WebSettings webSettings,
+            WebStartup webStartup, YouTubeAPIv3 youTubeApi) {
         this.botIdentity = botIdentity;
         this.caselessProperties = caselessProperties;
-        this.channelJoinService = channelJoinService;
         this.chatConnectionService = chatConnectionService;
         this.classDataArchiveService = classDataArchiveService;
-        this.commandDispatcher = commandDispatcher;
-        this.consoleEventHandler = consoleEventHandler;
         this.consoleInputStarter = consoleInputStarter;
         this.databaseBackupService = databaseBackupService;
-        this.datastore2Provider = datastore2Provider;
-        this.datastoreBootstrap = datastoreBootstrap;
-        this.debugSettings = debugSettings;
+        this.datastore2 = datastore2;
         this.discordApiProvider = discordApiProvider;
         this.eventBus = eventBus;
-        this.loggingSetup = loggingSetup;
         this.pidFileService = pidFileService;
-        this.restartRunner = restartRunner;
         this.scriptBootstrap = scriptBootstrap;
-        this.scriptEventManagerProvider = scriptEventManagerProvider;
         this.stopCoordinator = stopCoordinator;
         this.twitchAuthService = twitchAuthService;
-        this.twitchValidateProvider = twitchValidateProvider;
-        this.uncaughtExceptionHandler = uncaughtExceptionHandler;
-        this.updateCheckServiceProvider = updateCheckServiceProvider;
-        this.webConfigScriptsProvider = webConfigScriptsProvider;
+        this.twitchValidate = twitchValidate;
+        this.webConfigScripts = webConfigScripts;
         this.webSettings = webSettings;
         this.webStartup = webStartup;
         this.youTubeApi = youTubeApi;
@@ -223,23 +159,7 @@ public final class PhantomBot implements SmartLifecycle {
      */
     @Override
     public void start() {
-        // debuglog turns debug output on as well, sent to the log only
-        RuntimeFlags.applyDebugOn(this.debugSettings.debugOn());
-
-        /* Set the exeption handler */
-        tv.phantombot.console.debug.println("Set uncaught exception handler");
-        Thread.setDefaultUncaughtExceptionHandler(this.uncaughtExceptionHandler);
-
-        this.loggingSetup.apply();
-
-        /* Start loading the bot information */
-        BotInfo.printBanner();
-
-        this.loggingSetup.removePlaceholder();
-
         this.twitchAuthService.start();
-
-        this.datastoreBootstrap.init();
 
         /* Set the oauth key in the Twitch api and perform a validation. */
         tv.phantombot.console.debug.println("Validate OAuths");
@@ -283,19 +203,11 @@ public final class PhantomBot implements SmartLifecycle {
         tv.phantombot.console.debug.println("Set exit handler");
         this.running = true;
 
-        /* Check for a update with PhantomBot */
-        tv.phantombot.console.debug.println("Check update");
-        // Creating it starts the daily check
-        this.updateCheckServiceProvider.getObject();
-
         this.databaseBackupService.start();
 
         this.classDataArchiveService.start();
 
         this.consoleInputStarter.start();
-
-        /* Spring registers the script event manager on the event bus when it creates it */
-        this.scriptEventManagerProvider.getObject();
 
         if (!this.webStartup.start()) {
             // Exits from another thread, so this executor thread is not held while the bot shuts down
@@ -318,10 +230,10 @@ public final class PhantomBot implements SmartLifecycle {
                 }
             }
             this.retryInitChat("Channel to join is not set", "Please go to the bot's built-in setup page and set the Channel in the Admin section", "/setup/");
-        } else if (!this.twitchValidateProvider.getObject().isChatValid()) {
+        } else if (!this.twitchValidate.isChatValid()) {
             tv.phantombot.console.debug.println("Bot OAuth not set");
             this.retryInitChat("The Bot (Chat) OAuth is not set or is invalid", "Please go to the bot's built-in OAuth page and set up a new Bot (Chat) token", "/oauth/");
-        } else if (!this.twitchValidateProvider.getObject().isAPIValid()) {
+        } else if (!this.twitchValidate.isAPIValid()) {
             tv.phantombot.console.debug.println("API OAuth not set");
             this.retryInitChat("The Broadcaster (API) OAuth is not set or is invalid", "Please go to the bot's built-in OAuth page and set up a new Broadcaster (API) token", "/oauth/");
         } else if (this.chatConnectionService.getSession() == null) {
@@ -359,7 +271,7 @@ public final class PhantomBot implements SmartLifecycle {
     }
 
     private void initAPIsWebConfigs() {
-        if (!this.twitchValidateProvider.getObject().isChatValid()) {
+        if (!this.twitchValidate.isChatValid()) {
             tv.phantombot.console.debug.println("Bot OAuth not set");
             return;
         }
@@ -371,7 +283,7 @@ public final class PhantomBot implements SmartLifecycle {
         /* print a extra line in the console. */
         this.print("");
 
-        this.webConfigScriptsProvider.getObject().start();
+        this.webConfigScripts.start();
     }
 
     /**
@@ -397,7 +309,7 @@ public final class PhantomBot implements SmartLifecycle {
         this.stopCoordinator.register(Step.DATASTORE, () -> {
             this.print("Closing the database...");
             tv.phantombot.console.debug.println("Close DB");
-            this.datastore2Provider.getObject().dispose();
+            this.datastore2.dispose();
         });
 
         this.stopCoordinator.register(Step.BOTLOGIN, () -> {
@@ -412,18 +324,12 @@ public final class PhantomBot implements SmartLifecycle {
     }
 
     /**
-     * Returns the bot name during shutdown, without creating {@link TwitchValidate} just to read it
+     * Returns the bot name during shutdown
      *
-     * @return the bot name, or an empty string if {@link TwitchValidate} was never created
+     * @return the chat login's name, or an empty string if it is not known
      */
     private String exitBotName() {
-        for (String name : this.beanFactory.getBeanNamesForType(TwitchValidate.class, true, false)) {
-            if (this.beanFactory.containsSingleton(name)) {
-                return this.beanFactory.getBean(name, TwitchValidate.class).getChatLogin();
-            }
-        }
-
-        return "";
+        return this.twitchValidate.getChatLogin();
     }
 
     /**

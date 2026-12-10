@@ -34,6 +34,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -45,6 +48,7 @@ import org.json.JSONStringer;
 
 import tv.phantombot.app.BotState;
 import tv.phantombot.app.DebugSettings;
+import tv.phantombot.app.StopCoordinator;
 import tv.phantombot.net.http.HttpClient;
 import tv.phantombot.net.http.HttpClientResponse;
 import tv.phantombot.net.http.NotJSONException;
@@ -58,10 +62,11 @@ import tv.phantombot.twitch.eventsub.EventSubSubscription;
 
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
+import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.context.annotation.Lazy;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
+import reactor.core.Exceptions;
 import reactor.core.publisher.Mono;
 import reactor.util.annotation.Nullable;
 import tv.phantombot.config.CaselessProperties;
@@ -75,14 +80,16 @@ import tv.phantombot.twitch.helix.Helix.PredictionStatus;
  * @author gmt2001
  */
 @Component
-// Created when first used; without @Lazy, Spring Boot creates a bean with @Scheduled methods at startup
-@Lazy
 public class Helix {
 
     // The current instance of Helix.
     // The base URL for Twitch API Helix.
     private static final String BASE_URL = "https://api.twitch.tv/helix";
     private static final int QUEUE_TIME = 5000;
+    // How long the bot waits for a queue run that is still sending when it stops, in seconds
+    private static final int QUEUE_STOP_WAIT = 10;
+    // How long the bot then spends sending the requests still queued when it stops, in seconds
+    private static final int QUEUE_STOP_SEND = 5;
     /**
      * Cache time for queries, in ms.
      */
@@ -110,19 +117,61 @@ public class Helix {
     private final CaselessProperties caselessProperties;
     private final DebugSettings debugSettings;
     private final TwitchSettings twitchSettings;
+    // Providers: TwitchAuthService and ViewerCache both need this bean
     private final ObjectProvider<TwitchAuthService> twitchAuthServiceProvider;
-    private final ObjectProvider<TwitchValidate> twitchValidateProvider;
+    private final TwitchValidate twitchValidate;
     private final ObjectProvider<ViewerCache> viewerCacheProvider;
+    private final TaskScheduler taskScheduler;
+    private final StopCoordinator stopCoordinator;
 
     private Helix(CaselessProperties caselessProperties, DebugSettings debugSettings, TwitchSettings twitchSettings,
-            ObjectProvider<TwitchAuthService> twitchAuthServiceProvider, ObjectProvider<TwitchValidate> twitchValidateProvider,
-            ObjectProvider<ViewerCache> viewerCacheProvider) {
+            ObjectProvider<TwitchAuthService> twitchAuthServiceProvider, TwitchValidate twitchValidate,
+            ObjectProvider<ViewerCache> viewerCacheProvider, TaskScheduler taskScheduler, StopCoordinator stopCoordinator) {
         this.caselessProperties = caselessProperties;
         this.debugSettings = debugSettings;
         this.twitchSettings = twitchSettings;
         this.twitchAuthServiceProvider = twitchAuthServiceProvider;
-        this.twitchValidateProvider = twitchValidateProvider;
+        this.twitchValidate = twitchValidate;
         this.viewerCacheProvider = viewerCacheProvider;
+        this.taskScheduler = taskScheduler;
+        this.stopCoordinator = stopCoordinator;
+    }
+
+    /**
+     * Starts sending the queued requests on the bot's scheduler, and registers the step that sends the last ones after the scripts
+     * are stopped. A {@code @Scheduled} job would be canceled when the application closes, before the scripts get the shutdown
+     * event
+     */
+    @PostConstruct
+    void startQueue() {
+        ScheduledFuture<?> future = this.taskScheduler.scheduleWithFixedDelay(this::processQueue,
+                Instant.now().plusMillis(1000 + QUEUE_TIME), Duration.ofMillis(QUEUE_TIME));
+        this.stopCoordinator.register(StopCoordinator.Step.HELIX_QUEUE, () -> this.stopQueue(future));
+    }
+
+    /**
+     * Stops the queue, then sends the requests still in it for up to {@link #QUEUE_STOP_SEND} seconds. If a queue run is still sending
+     * after {@link #QUEUE_STOP_WAIT} seconds, or time runs out, the rest is left
+     *
+     * @param future the queue's scheduled runs
+     */
+    private void stopQueue(ScheduledFuture<?> future) {
+        tv.phantombot.console.debug.println("Send the last Helix requests");
+        future.cancel(false);
+
+        try {
+            if (this.lock.tryLock(QUEUE_STOP_WAIT, TimeUnit.SECONDS)) {
+                try {
+                    this.sendQueuedRequests(Instant.now().plusSeconds(QUEUE_STOP_SEND));
+                } finally {
+                    this.lock.unlock();
+                }
+            } else {
+                tv.phantombot.console.debug.println("The Helix queue is still sending, not waiting for it");
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     public void setOAuth(String oauth) {
@@ -181,8 +230,8 @@ public class Helix {
     private void checkRateLimit() {
         if (getRemainingRateLimit() <= 0) {
             try {
-                // Sleep until a token is returned to the bucket
-                Thread.sleep(System.currentTimeMillis() - (this.getLimitResetTime() / maxRateLimit) + 20);
+                // Sleep until the bucket is full again
+                Thread.sleep(this.rateLimitWait().toMillis());
             } catch (InterruptedException ex) {
                 tv.phantombot.console.err.printStackTrace(ex);
             }
@@ -191,22 +240,29 @@ public class Helix {
 
     private Mono<Long> waitForRateLimit() {
         if (getRemainingRateLimit() <= 0) {
-            return Mono.delay(Duration.ofMillis(System.currentTimeMillis() - (this.getLimitResetTime() / maxRateLimit) + 20));
+            return Mono.delay(this.rateLimitWait());
         }
 
         return Mono.delay(Duration.ZERO);
     }
 
     /**
+     * How long to wait when no requests are left: until the bucket is full again, which Twitch gives as {@code Ratelimit-Reset}, and 20
+     * ms more
+     *
+     * @return the wait
+     */
+    Duration rateLimitWait() {
+        return Duration.ofMillis(Math.max(0, this.getLimitResetTime() - System.currentTimeMillis()) + 20);
+    }
+
+    /**
      * Sends the queued requests, every 5 seconds after the previous run ends
      */
-    @Scheduled(fixedDelay = QUEUE_TIME, initialDelay = 1000 + QUEUE_TIME)
     private void processQueue() {
         if (!lock.isHeldByCurrentThread() && lock.tryLock()) {
             try {
-                while (!requestQueue.isEmpty()) {
-                    waitForRateLimit().then(requestQueue.poll()).block();
-                }
+                this.sendQueuedRequests(null);
 
                 Instant d = Instant.now();
                 calls.entrySet().stream().filter(kvp -> (kvp.getValue().expires.isBefore(d))).forEachOrdered(kvp -> {
@@ -215,6 +271,44 @@ public class Helix {
             } finally {
                 lock.unlock();
             }
+        }
+    }
+
+    /**
+     * Sends the queued requests one by one, keeping to the rate limit. The caller holds {@link #lock}
+     *
+     * @param deadline when to stop sending, leaving the rest queued; {@code null} to send them all
+     */
+    private void sendQueuedRequests(Instant deadline) {
+        while (!requestQueue.isEmpty()) {
+            if (deadline == null) {
+                waitForRateLimit().then(requestQueue.poll()).block();
+                continue;
+            }
+
+            Duration left = Duration.between(Instant.now(), deadline);
+            if (left.isNegative() || left.isZero() || !this.sendNext(left)) {
+                tv.phantombot.console.debug.println("Out of time, not sending the last " + requestQueue.size() + " Helix requests");
+                return;
+            }
+        }
+    }
+
+    /**
+     * Sends the next queued request, keeping to the rate limit, if that takes less than the time given
+     *
+     * @param left the time left
+     * @return {@code false} if the time ran out
+     */
+    private boolean sendNext(Duration left) {
+        try {
+            waitForRateLimit().then(requestQueue.poll()).timeout(left).block();
+            return true;
+        } catch (RuntimeException ex) {
+            if (Exceptions.unwrap(ex) instanceof TimeoutException) {
+                return false;
+            }
+            throw ex;
         }
     }
 
@@ -294,7 +388,7 @@ public class Helix {
             }
 
             HttpHeaders headers = HttpClient.createHeaders(type, true);
-            headers.add("Client-ID", this.caselessProperties.getProperty("clientid", this.twitchValidateProvider.getObject().getAPIClientID()));
+            headers.add("Client-ID", this.caselessProperties.getProperty("clientid", this.twitchValidate.getAPIClientID()));
             headers.add("Authorization", "Bearer " + (oauth != null && !oauth.isBlank() ? oauth : this.oAuthToken));
             HttpClientResponse response = HttpClient.request(type, URIUtil.create(BASE_URL + endPoint), headers, data);
 
@@ -2207,7 +2301,7 @@ public class Helix {
 
         js.object().key("message").value(message).endObject();
 
-        String endpoint = "/whispers?" + this.qspValid("from_user_id", this.twitchValidateProvider.getObject().getChatUserID()) + this.qspValid("&to_user_id", to_user_id);
+        String endpoint = "/whispers?" + this.qspValid("from_user_id", this.twitchValidate.getChatUserID()) + this.qspValid("&to_user_id", to_user_id);
 
         return this.handleMutatorAsync(endpoint + js.toString(), () -> {
             return this.handleRequest(HttpMethod.POST, endpoint, js.toString(), this.caselessProperties.getProperty("oauth").replaceFirst("oauth:", ""));
@@ -2257,7 +2351,7 @@ public class Helix {
             only_manageable_rewardsS = only_manageable_rewards ? "true" : "false";
         }
 
-        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID())
+        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID())
                 + this.qspValid("&id", ids) + this.qspValid("&only_manageable_rewards", only_manageable_rewardsS);
 
         return this.handleQueryAsync(endpoint, () -> {
@@ -2437,7 +2531,7 @@ public class Helix {
 
         js.endObject();
 
-        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID());
+        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID());
         return this.handleMutatorAsync(endpoint + js.toString(), () -> {
             return this.handleRequest(HttpMethod.POST, endpoint, js.toString());
         });
@@ -2645,7 +2739,7 @@ public class Helix {
             throw new IllegalArgumentException("Must specify at least 1 parameter to update");
         }
 
-        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID())
+        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID())
                 + this.qspValid("&id", id);
         return this.handleMutatorAsync(endpoint + js.toString(), () -> {
             return this.handleRequest(HttpMethod.PATCH, endpoint, js.toString());
@@ -2681,7 +2775,7 @@ public class Helix {
             throw new IllegalArgumentException("id is required");
         }
 
-        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID())
+        String endpoint = "/channel_points/custom_rewards?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID())
                 + this.qspValid("&id", id);
         return this.handleMutatorAsync(endpoint, () -> {
             return this.handleRequest(HttpMethod.DELETE, endpoint);
@@ -2766,7 +2860,7 @@ public class Helix {
         JSONStringer js = new JSONStringer();
         js.object().key("status").value(newStatus.name()).endObject();
 
-        String endpoint = "/channel_points/custom_rewards/redemptions?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID())
+        String endpoint = "/channel_points/custom_rewards/redemptions?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID())
                 + this.qspValid("&id", ids) + this.qspValid("&reward_id", reward_id);
         return this.handleMutatorAsync(endpoint + js.toString(), () -> {
             return this.handleRequest(HttpMethod.PATCH, endpoint, js.toString());
@@ -2815,7 +2909,7 @@ public class Helix {
         JSONStringer js = new JSONStringer();
         js.object().key("is_active").value(isActive).endObject();
 
-        String endpoint = "/moderation/shield_mode?" + this.qspValid("broadcaster_id", broadcaster_id) + this.qspValid("&moderator_id", this.twitchValidateProvider.getObject().getAPIUserID());
+        String endpoint = "/moderation/shield_mode?" + this.qspValid("broadcaster_id", broadcaster_id) + this.qspValid("&moderator_id", this.twitchValidate.getAPIUserID());
 
         return this.handleMutatorAsync(endpoint + js.toString(), () -> {
             return this.handleRequest(HttpMethod.PUT, endpoint, js.toString());
@@ -2859,7 +2953,7 @@ public class Helix {
             throw new IllegalArgumentException("to_broadcaster_id is required");
         }
 
-        String endpoint = "/chat/shoutouts?" + this.qspValid("from_broadcaster_id", from_broadcaster_id) + this.qspValid("&to_broadcaster_id", to_broadcaster_id) + this.qspValid("&moderator_id", this.twitchValidateProvider.getObject().getAPIUserID());
+        String endpoint = "/chat/shoutouts?" + this.qspValid("from_broadcaster_id", from_broadcaster_id) + this.qspValid("&to_broadcaster_id", to_broadcaster_id) + this.qspValid("&moderator_id", this.twitchValidate.getAPIUserID());
 
         return this.handleMutatorAsync(endpoint, () -> {
             return this.handleRequest(HttpMethod.POST, endpoint);
@@ -3146,7 +3240,7 @@ public class Helix {
             ids = pollIds.stream().limit(apiLimit).collect(Collectors.joining("&id="));
         }
 
-        String endpoint = "/polls?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID())
+        String endpoint = "/polls?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID())
                 + this.qspValid("&id", ids) + this.qspValid("&first", Integer.toString(first))
                 + this.qspValid("&after", after);
 
@@ -3220,7 +3314,7 @@ public class Helix {
 
         JSONStringer js = new JSONStringer();
         js.object();
-        js.key("broadcaster_id").value(this.twitchValidateProvider.getObject().getAPIUserID());
+        js.key("broadcaster_id").value(this.twitchValidate.getAPIUserID());
         js.key("title").value(title);
         js.key("choices").array();
         validChoices.forEach(choice -> js.object().key("title").value(choice).endObject());
@@ -3272,7 +3366,7 @@ public class Helix {
 
         JSONStringer js = new JSONStringer();
         js.object();
-        js.key("broadcaster_id").value(this.twitchValidateProvider.getObject().getAPIUserID());
+        js.key("broadcaster_id").value(this.twitchValidate.getAPIUserID());
         js.key("id").value(id);
         js.key("status").value(status);
         js.endObject();
@@ -3319,7 +3413,7 @@ public class Helix {
             ids = id.stream().limit(25).collect(Collectors.joining("&id="));
         }
 
-        String endpoint = "/predictions?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID())
+        String endpoint = "/predictions?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID())
             + this.qspValid("&id", ids) + this.qspValid("&first", Integer.toString(first))
             + this.qspValid("&after", after);
 
@@ -3409,7 +3503,7 @@ public class Helix {
         JSONStringer js = new JSONStringer();
         js.object();
 
-        js.key("broadcaster_id").value(this.twitchValidateProvider.getObject().getAPIUserID());
+        js.key("broadcaster_id").value(this.twitchValidate.getAPIUserID());
         js.key("title").value(title);
         js.key("outcomes").array();
         validChoices.forEach(choice -> js.object().key("title").value(choice).endObject());
@@ -3492,7 +3586,7 @@ public class Helix {
         JSONStringer js = new JSONStringer();
         js.object();
 
-        js.key("broadcaster_id").value(this.twitchValidateProvider.getObject().getAPIUserID());
+        js.key("broadcaster_id").value(this.twitchValidate.getAPIUserID());
         js.key("id").value(id);
         js.key("status").value(status.name());
 
@@ -3607,7 +3701,7 @@ public class Helix {
             return Mono.empty();
         }
 
-        return this.getChattersAsync(this.viewerCacheProvider.getObject().broadcaster().id(), this.twitchValidateProvider.getObject().getAPIUserID(), first, after);
+        return this.getChattersAsync(this.viewerCacheProvider.getObject().broadcaster().id(), this.twitchValidate.getAPIUserID(), first, after);
     }
 
     /**
@@ -3911,7 +4005,7 @@ public class Helix {
 
         js.object()
             .key("broadcaster_id").value(broadcaster_id)
-            .key("sender_id").value(this.twitchValidateProvider.getObject().getChatUserID())
+            .key("sender_id").value(this.twitchValidate.getChatUserID())
             .key("message").value(message.substring(0, Math.min(message.length(), 500)));
         
         if (reply_parent_message_id != null && !reply_parent_message_id.isBlank()) {
@@ -3968,7 +4062,7 @@ public class Helix {
             ids = id.stream().limit(50).collect(Collectors.joining("&id="));
         }
 
-        String endpoint = "/bits/custom_power_ups?" + this.qspValid("broadcaster_id", this.twitchValidateProvider.getObject().getAPIUserID())
+        String endpoint = "/bits/custom_power_ups?" + this.qspValid("broadcaster_id", this.twitchValidate.getAPIUserID())
                 + this.qspValid("&id", ids);
 
         return this.handleQueryAsync(endpoint, () -> {
@@ -4050,15 +4144,15 @@ public class Helix {
     }
 
     private String chooseModeratorId(String scope) {
-        if (this.twitchValidateProvider.getObject().hasChatScope(scope) && !this.twitchSettings.useBroadcasterForChatCommands()) {
-            return this.twitchValidateProvider.getObject().getChatUserID();
+        if (this.twitchValidate.hasChatScope(scope) && !this.twitchSettings.useBroadcasterForChatCommands()) {
+            return this.twitchValidate.getChatUserID();
         }
 
-        return this.twitchValidateProvider.getObject().getAPIUserID();
+        return this.twitchValidate.getAPIUserID();
     }
 
     private String chooseModeratorOAuth(String scope) {
-        if (this.twitchValidateProvider.getObject().hasChatScope(scope) && !this.twitchSettings.useBroadcasterForChatCommands()) {
+        if (this.twitchValidate.hasChatScope(scope) && !this.twitchSettings.useBroadcasterForChatCommands()) {
             return this.caselessProperties.getProperty("oauth").replaceFirst("oauth:", "");
         }
 

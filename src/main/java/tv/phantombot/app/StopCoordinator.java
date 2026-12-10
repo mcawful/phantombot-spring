@@ -27,9 +27,12 @@ import tv.phantombot.PhantomBot;
 /**
  * Runs the steps that stop the bot, in a fixed order
  * <p>
- * A component registers the step that stops it when it starts, so a component which was never created is not created at
- * shutdown just to be stopped. {@link PhantomBot#onExit()} runs the steps once, in the order of {@link Step}. Each step runs
- * on its own, so one that fails does not keep the later ones, such as closing the database, from running
+ * Each component registers the step that stops it, when it is created or when it starts, so a part that never started is not
+ * stopped. {@link PhantomBot#onExit()} runs the steps once, in the order of {@link Step}. Each step runs on its own, so one
+ * that fails does not keep the later ones, such as closing the database, from running
+ * <p>
+ * The steps are a fixed list rather than {@code Phased} beans, so the printed shutdown order stays the same whichever bean
+ * Spring creates first
  *
  * @author mcawful
  */
@@ -97,9 +100,17 @@ public final class StopCoordinator {
          */
         SOCIAL_PLATFORMS,
         /**
+         * Cancel the scripts' timers, so none runs while the scripts stop
+         */
+        SCRIPT_TIMERS,
+        /**
          * Stop every script
          */
         SCRIPTS,
+        /**
+         * Send the Twitch API requests still queued, then stop the queue
+         */
+        HELIX_QUEUE,
         /**
          * Stop pinging the Song Requests player pages
          */
@@ -157,6 +168,22 @@ public final class StopCoordinator {
 
             this.actions.computeIfAbsent(step, s -> new ArrayList<>()).add(action);
         }
+    }
+
+    /**
+     * Registers an action that first writes what it stops to the console and the debug output
+     *
+     * @param step the step
+     * @param message the line written to the console
+     * @param debugMessage the line written to the debug output
+     * @param action the action
+     */
+    public void register(Step step, String message, String debugMessage, Runnable action) {
+        this.register(step, () -> {
+            tv.phantombot.console.out.println(message);
+            tv.phantombot.console.debug.println(debugMessage);
+            action.run();
+        });
     }
 
     /**

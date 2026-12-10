@@ -32,7 +32,6 @@ import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.ssl.SslContext;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.server.reactive.HttpHandler;
 import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
 import org.springframework.http.server.reactive.ServerHttpRequest;
@@ -58,9 +57,10 @@ public final class HTTPWSServer {
     public static final String HEADER_CF_RAY = "CF-Ray";
 
     /**
-     * The server's event loops, used only by this server (not the global ones of Reactor Netty, which the HTTP client uses)
+     * The server's event loops, used only by this server (not the global ones of Reactor Netty, which the HTTP client uses); made
+     * by {@link #start()}
      */
-    private final LoopResources loopResources = LoopResources.create("pbhttpws", LoopResources.DEFAULT_IO_WORKER_COUNT, false);
+    private LoopResources loopResources;
     /**
      * The server's listener
      */
@@ -77,7 +77,7 @@ public final class HTTPWSServer {
     private final WebHandlerRegistry registry;
     private final WsSessionRegistry sessions;
     private final WebSocketFront webSocketFront;
-    private final ObjectProvider<WebFilterChainProxy> securityFilterProvider;
+    private final WebFilterChainProxy securityFilter;
 
     /**
      * Constructor
@@ -87,18 +87,25 @@ public final class HTTPWSServer {
      * @param registry the registered handlers
      * @param sessions the open WebSocket connections
      * @param webSocketFront runs the WebSocket connections
-     * @param securityFilterProvider provides Spring Security's filter, when the server is made
+     * @param securityFilter Spring Security's filter
      */
     private HTTPWSServer(WebSettings webSettings, TlsContextService tls, WebHandlerRegistry registry, WsSessionRegistry sessions,
-            WebSocketFront webSocketFront, ObjectProvider<WebFilterChainProxy> securityFilterProvider) {
-        this.securityFilterProvider = securityFilterProvider;
+            WebSocketFront webSocketFront, WebFilterChainProxy securityFilter) {
+        this.securityFilter = securityFilter;
         this.webSettings = webSettings;
         this.tls = tls;
         this.registry = registry;
         this.sessions = sessions;
         this.webSocketFront = webSocketFront;
+    }
 
+    /**
+     * Loads the certificate, if HTTPS is on, and binds the port of the settings the bot started with. Called once, after
+     * {@link #checkPortAvailable(WebServerSettings)}; a failure is printed and leaves the server closed
+     */
+    public void start() {
         WebServerSettings settings = this.webSettings.startup();
+        this.loopResources = LoopResources.create("pbhttpws", LoopResources.DEFAULT_IO_WORKER_COUNT, false);
 
         try {
             if (settings.useHttps()) {
@@ -150,7 +157,7 @@ public final class HTTPWSServer {
         if (this.isTlsEnabled()) {
             filters.add(new HttpSslRedirectHandler());
         }
-        filters.add(this.securityFilterProvider.getObject());
+        filters.add(this.securityFilter);
 
         HttpHandler httpHandler = WebHttpHandlerBuilder.webHandler(new HttpServerPageHandler(this.registry, this.webSocketFront)).filters(f -> f.addAll(filters))
                 .exceptionHandler(new PbErrorWebExceptionHandler()).build();
@@ -188,7 +195,7 @@ public final class HTTPWSServer {
     /**
      * Checks if the server's port is free, and prints why the bot exits if it is not
      * <p>
-     * Called before the server is created, so the bot does not exit while Spring is still creating the server
+     * Called before the server is started, so the bot does not exit while its own server holds the port
      *
      * @param settings the web server settings the bot started with
      * @return {@code true} if the port is free
@@ -285,7 +292,9 @@ public final class HTTPWSServer {
         this.sessions.closeAll();
         closeListener(this.server);
         closeListener(this.server2);
-        this.loopResources.disposeLater(Duration.ofSeconds(3), Duration.ofSeconds(5)).subscribe();
+        if (this.loopResources != null) {
+            this.loopResources.disposeLater(Duration.ofSeconds(3), Duration.ofSeconds(5)).subscribe();
+        }
     }
 
     /**

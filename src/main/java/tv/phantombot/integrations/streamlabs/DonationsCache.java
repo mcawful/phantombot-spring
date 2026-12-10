@@ -19,59 +19,64 @@
 package tv.phantombot.integrations.streamlabs;
 
 import java.net.URISyntaxException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-
-import tv.phantombot.datastore.DataStore;
-import tv.phantombot.scheduling.ExecutorService;
-
-import net.engio.mbassy.listener.Handler;
-import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
+
 import tv.phantombot.app.StopCoordinator;
+import tv.phantombot.datastore.DataStore;
 import tv.phantombot.event.EventBus;
-import tv.phantombot.event.Listener;
 import tv.phantombot.event.streamlabs.donate.StreamLabsDonationEvent;
 import tv.phantombot.event.streamlabs.donate.StreamLabsDonationInitializedEvent;
 import tv.phantombot.event.webpanel.websocket.WebPanelSocketUpdateEvent;
 import tv.phantombot.web.panel.PanelBroadcaster;
+import tv.phantombot.web.panel.PanelScriptEndpoint;
 
 @Component
-public class DonationsCache implements Listener {
+public class DonationsCache implements PanelScriptEndpoint {
 
-    private ScheduledFuture<?> updateFuture = null;
+    private volatile ScheduledFuture<?> updateFuture = null;
     private boolean firstUpdate = true;
     private int lastId;
     private long lastTimestamp = 0;
 
     private final EventBus eventBus;
     private final DataStore dataStore;
-    private final ObjectProvider<StreamLabsAPI> streamLabsApiProvider;
+    private final StreamLabsAPI streamLabsApi;
     private final PanelBroadcaster panelBroadcaster;
+    private final TaskScheduler taskScheduler;
+    private final StopCoordinator stopCoordinator;
 
     private DonationsCache(EventBus eventBus, DataStore dataStore, StopCoordinator stopCoordinator,
-            ObjectProvider<StreamLabsAPI> streamLabsApiProvider, PanelBroadcaster panelBroadcaster) {
+            StreamLabsAPI streamLabsApi, PanelBroadcaster panelBroadcaster, TaskScheduler taskScheduler) {
         this.eventBus = eventBus;
         this.dataStore = dataStore;
-        this.streamLabsApiProvider = streamLabsApiProvider;
+        this.streamLabsApi = streamLabsApi;
         this.panelBroadcaster = panelBroadcaster;
-        this.lastId = this.dataStore.GetInteger("settings", "", "DonationsCache_lastId");
+        this.taskScheduler = taskScheduler;
+        this.stopCoordinator = stopCoordinator;
+    }
 
-        this.updateFuture = ExecutorService.scheduleAtFixedRate(this::run, 20, 30, TimeUnit.SECONDS);
-        stopCoordinator.register(StopCoordinator.Step.DONATIONS_CACHE, () -> {
-            tv.phantombot.console.out.println("Terminating the Streamlabs cache...");
-            tv.phantombot.console.debug.println("Kill DonationsCache");
-            this.kill();
-        });
+    /**
+     * Reads the last donation seen, starts checking for new ones every 30 seconds, after 20 seconds, and registers the step that
+     * stops it. Called once, when the bot joins its channel
+     */
+    public void start() {
+        this.lastId = this.dataStore.GetInteger("settings", "", "DonationsCache_lastId");
+        this.updateFuture = this.taskScheduler.scheduleAtFixedRate(this::run, Instant.now().plusSeconds(20), Duration.ofSeconds(30));
+        this.stopCoordinator.register(StopCoordinator.Step.DONATIONS_CACHE, "Terminating the Streamlabs cache...",
+                "Kill DonationsCache", this::kill);
     }
 
     private void run() {
         try {
-            if (this.streamLabsApiProvider.getObject().hasAccessToken()) {
+            if (this.streamLabsApi.hasAccessToken()) {
                 this.updateCache();
             }
         } catch (Exception ex) {
@@ -80,7 +85,7 @@ public class DonationsCache implements Listener {
     }
 
     private void updateCache() throws Exception {
-        JSONObject jsonResult = this.streamLabsApiProvider.getObject().GetDonations(this.lastId);
+        JSONObject jsonResult = this.streamLabsApi.GetDonations(this.lastId);
         JSONArray donations = null;
         boolean hasChanged = false;
 
@@ -123,12 +128,25 @@ public class DonationsCache implements Listener {
         }
     }
 
-    @Handler
-    public void onWebPanelSocketUpdateEvent(WebPanelSocketUpdateEvent event) {
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public String script() {
+        return "DonationsCache.java";
+    }
+
+    /**
+     * Answers the panel's request to authorize Streamlabs
+     *
+     * @param event the request
+     */
+    @Override
+    public void handle(WebPanelSocketUpdateEvent event) {
         if (event.getId().equals("streamlabs_authorize") && event.getArgs().length >= 4) {
             try {
                 this.panelBroadcaster.object(event.getId(), Collections.singletonMap("success",
-                this.streamLabsApiProvider.getObject().authorize(event.getArgs()[0], event.getArgs()[1], event.getArgs()[2], event.getArgs()[3])));
+                this.streamLabsApi.authorize(event.getArgs()[0], event.getArgs()[1], event.getArgs()[2], event.getArgs()[3])));
             } catch (URISyntaxException ex) {
                 this.panelBroadcaster.object(event.getId(), Collections.singletonMap("success", false));
                 tv.phantombot.console.err.printStackTrace(ex);

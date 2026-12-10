@@ -22,8 +22,7 @@ import java.util.function.Supplier;
 
 import org.jooq.Condition;
 import org.jooq.DSLContext;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Repository;
 
 import tv.phantombot.datastore2.Datastore2;
 import tv.phantombot.web.passkeys.PanelPasskeySetupTable.SetupLinkRecord;
@@ -40,7 +39,7 @@ import tv.phantombot.web.panel.user.PanelCredentialHooks;
  *
  * @author mcawful
  */
-@Component
+@Repository
 public final class PasskeyStore implements PanelCredentialHooks {
 
     /**
@@ -53,17 +52,17 @@ public final class PasskeyStore implements PanelCredentialHooks {
     }
 
     private final ReentrantLock lock = new ReentrantLock();
-    private final ObjectProvider<Datastore2> datastore2Provider;
+    private final Datastore2 datastore2;
     private final PanelSessionStore sessions;
 
     /**
      * Constructor
      *
-     * @param datastore2Provider the database
+     * @param datastore2 the database
      * @param sessions the passkey sessions, ended with the passkeys they were started with
      */
-    public PasskeyStore(ObjectProvider<Datastore2> datastore2Provider, PanelSessionStore sessions) {
-        this.datastore2Provider = datastore2Provider;
+    public PasskeyStore(Datastore2 datastore2, PanelSessionStore sessions) {
+        this.datastore2 = datastore2;
         this.sessions = sessions;
     }
 
@@ -71,7 +70,7 @@ public final class PasskeyStore implements PanelCredentialHooks {
      * @return the jOOQ context of the database
      */
     private DSLContext dsl() {
-        return this.datastore2Provider.getObject().dslContext();
+        return this.datastore2.dslContext();
     }
 
     /**

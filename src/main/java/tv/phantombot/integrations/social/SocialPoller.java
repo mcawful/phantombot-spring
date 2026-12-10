@@ -23,14 +23,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
+
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.stereotype.Component;
 
 import tv.phantombot.app.BotState;
+import tv.phantombot.app.StopCoordinator;
 import tv.phantombot.datastore.DataStore;
-import tv.phantombot.scheduling.ExecutorService;
-
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.stereotype.Component;
 import tv.phantombot.event.EventBus;
 import tv.phantombot.event.social.SocialActivityEvent;
 import tv.phantombot.event.social.SocialRepostersEvent;
@@ -70,29 +69,44 @@ public final class SocialPoller {
     private static final int FAILURES_BEFORE_LOGGING = 3;
     private static final int STALE_POLLS = 10;
     private static final long STALE_SECONDS = 3600;
-    private final ScheduledFuture<?> future;
+    private volatile ScheduledFuture<?> future;
     private final Map<String, Instant> lastErrorLog = new ConcurrentHashMap<>();
     private final Map<String, Integer> failures = new ConcurrentHashMap<>();
 
     private final EventBus eventBus;
     private final DataStore dataStore;
-    private final ObjectProvider<SocialPlatformRegistry> socialPlatformRegistryProvider;
+    private final SocialPlatformRegistry socialPlatformRegistry;
+    private final TaskScheduler taskScheduler;
+    private final StopCoordinator stopCoordinator;
 
-    private SocialPoller(EventBus eventBus, DataStore dataStore,
-            ObjectProvider<SocialPlatformRegistry> socialPlatformRegistryProvider) {
+    SocialPoller(EventBus eventBus, DataStore dataStore, SocialPlatformRegistry socialPlatformRegistry,
+            TaskScheduler taskScheduler, StopCoordinator stopCoordinator) {
         this.eventBus = eventBus;
         this.dataStore = dataStore;
-        this.socialPlatformRegistryProvider = socialPlatformRegistryProvider;
-
-        this.future = ExecutorService.scheduleAtFixedRate(this::run, 20, 15, TimeUnit.SECONDS);
+        this.socialPlatformRegistry = socialPlatformRegistry;
+        this.taskScheduler = taskScheduler;
+        this.stopCoordinator = stopCoordinator;
     }
 
-    private void run() {
+    /**
+     * Starts polling every 15 seconds, after 20 seconds, and registers the step that stops it. Called once, when the bot joins
+     * its channel
+     */
+    public void start() {
+        this.future = this.taskScheduler.scheduleAtFixedRate(this::run, Instant.now().plusSeconds(20), Duration.ofSeconds(15));
+        this.stopCoordinator.register(StopCoordinator.Step.SOCIAL_POLLER, "Terminating the social media poller...",
+                "Kill SocialPoller", this::kill);
+    }
+
+    /**
+     * Polls every platform that is set up, for the kinds that are due
+     */
+    void run() {
         if (BotState.isExiting()) {
             return;
         }
 
-        for (SocialPlatform platform : this.socialPlatformRegistryProvider.getObject().getPlatforms()) {
+        for (SocialPlatform platform : this.socialPlatformRegistry.getPlatforms()) {
             if (!platform.isConfigured()) {
                 continue;
             }
