@@ -19,9 +19,9 @@ It is based on PhantomBot v3.24.7.0. There are no releases or published images; 
 
 - **Build:** Gradle (with the wrapper) instead of Ant and Ivy, in the standard `src/main/java` layout, so any Java IDE imports it
   directly. Unused classes, language keys and web files were removed.
-- **Application:** the bot runs as a Spring Boot application. Its parts are Spring beans with constructor injection instead of
-  static singletons, split into services by feature (Twitch sign-in, chat connection, command dispatch, panel users, passkeys,
-  console commands, database, backups, update checks), and they start and stop in a fixed order.
+- **Application:** the bot runs as a Spring Boot application. Its parts are Spring beans with constructor injection, created when
+  the bot starts, instead of static singletons, split into services by feature (Twitch sign-in, chat connection, command dispatch,
+  panel users, passkeys, console commands, database, backups, update checks), and they start and stop in a fixed order.
 - **Web server:** Spring WebFlux on Reactor Netty, with Spring Security for sign-in, instead of a hand-written Netty server. The
   pages, the API, Bot Setup and OAuth are controllers; the panel's websocket actions are separate classes.
 - **Settings:** each area has a typed settings class, and a test keeps them in step with the generated Bot Setup page. Saving the
@@ -29,12 +29,13 @@ It is based on PhantomBot v3.24.7.0. There are no releases or published images; 
 - **Errors:** a failing background task is logged instead of disappearing, and a database that can not be opened ends the bot
   with a message instead of leaving it hanging.
 - **Secrets in logs:** passwords and tokens are kept out of the logs, debug output and request logs.
-- **Tests:** about 390 unit and contract tests and 300 integration tests, which start real bots in temporary folders and check
+- **Tests:** about 430 unit and contract tests and 300 integration tests, which start real bots in temporary folders and check
   every web route with every kind of sign-in, the websockets, the database stores, the console commands, and the startup and
   shutdown order. Upstream has no tests.
 - **Fixes:** a number of upstream bugs are fixed here, among them `!blacklist add` and `remove`, `!notice addgame`, the VIP flag
-  being set backwards, refreshed tokens not being saved after a save on the OAuth page, and console setup commands losing their
-  answers.
+  being set backwards, refreshed tokens not being saved after a save on the OAuth page, console setup commands losing their
+  answers, script timers running on after the database closed at shutdown, and the bot and broadcaster not being looked up again
+  after a settings save.
 
 ## What stays the same
 
@@ -111,10 +112,17 @@ Your original bot stays as it was; start it as usual to go back.
 ## Code layout
 
 The Java code is in `src/main/java/tv/phantombot/`, in packages by feature. Each bean sits next to the code it serves; there are no
-`controller` or `service` folders. All beans are plain `@Component`s with constructor injection.
+`controller` or `service` folders. Beans take what they need in their constructors and are marked by role: `@Service`,
+`@Repository`, `@Controller`, `@Configuration`, or `@Component` for the rest (see [code style](development-resources/CODESTYLE.md)).
 
-**Controllers.** The web entry points implement `WebController` and register their routes in `WebHandlerRegistry` rather than
-using Spring MVC annotations, which keeps the answers to `HEAD`, `OPTIONS` and unknown methods the same as upstream's.
+Spring creates every bean when the bot starts, after the banner. Constructors only keep their parts: a bean that starts timers or
+connections does so in a `start()` method, called by the startup step that needs it, and registers its own stop step. Only
+`DiscordAPI` is created later (`@Lazy`), so a bot that never reaches the Discord step does not load Discord4J. Where two beans need
+each other, one takes an `ObjectProvider`; a test keeps that list short.
+
+**Controllers** (`@Controller`). The web entry points implement `WebController` and register their routes in `WebHandlerRegistry`
+rather than using Spring's request mapping annotations, which keeps the answers to `HEAD`, `OPTIONS` and unknown methods the same
+as upstream's.
 
 | Class | Serves |
 |---|---|
@@ -124,13 +132,12 @@ using Spring MVC annotations, which keeps the answers to `HEAD`, `OPTIONS` and u
 | `web/setup/SetupController` | Bot Setup |
 | `web/oauth/OAuthController` | the OAuth pages |
 
-**Services.**
+**Services** (`@Service`).
 
 | Package | Services |
 |---|---|
 | `app/` | `ClassDataArchiveService`, `PidFileService`, `UpdateCheckService` |
 | `datastore/` | `DatabaseBackupService` |
-| `scheduling/` | `ExecutorService` |
 | `twitch/` | `ChannelJoinService`, `auth/TwitchAuthService`, `tmi/ChatConnectionService` |
 | `web/data/` | `DatabaseQueryService`: database reads for the API, the panel and the player |
 | `web/oauth/` | `TwitchOAuthService` |
@@ -142,19 +149,31 @@ using Spring MVC annotations, which keeps the answers to `HEAD`, `OPTIONS` and u
 | `web/setup/` | `BotPropertiesService` |
 | `web/ytplayer/` | `YouTubePlayerService` |
 
+**Repositories** (`@Repository`): `web/panel/user/PanelUserRepository` (the panel users), `web/passkeys/PasskeyStore` (passkeys
+and setup links) and `web/passkeys/PanelSessionStore` (passkey sign-in sessions).
+
 **Other beans.**
 
+- **Configuration**: `scheduling/SchedulingConfiguration` (the shared thread pool, and the task scheduler that runs the
+  `@Scheduled` jobs on it), `web/security/WebSecurityConfiguration` (the sign-in chains) and the datastore factory in
+  `datastore2/Datastore2`, which loads the database, switches an old SQLite bot and creates the missing tables.
 - **Panel websocket actions**, `web/panel/actions/`: one bean per group of actions (such as `VersionAction`, `ScriptEventAction`,
-  `PanelUserAdminAction`), called by `PanelActionDispatcher`. The websocket connections themselves are in `web/server/`
-  (`WebSocketFront`, `WsSessionRegistry`).
+  `PanelUserAdminAction`), called by `PanelActionDispatcher`. `ScriptEventAction` also hands a request to the
+  `web/panel/PanelScriptEndpoint` bean of its script name (restarts, social account links, Streamlabs). The websocket connections
+  themselves are in `web/server/` (`WebSocketFront`, `WsSessionRegistry`).
 - **Console commands**, `console/commands/`: six beans by topic, such as `ConnectionConsoleCommands` and
   `PanelUserConsoleCommands`, found through `ConsoleCommandRegistry`.
 - **Settings**: one class per area, in its package: `app/DebugSettings`, `datastore/DatastoreSettings`,
   `discord/DiscordSettings`, `integrations/IntegrationSettings`, `net/NetworkSettings`, `script/ScriptSettings`,
-  `twitch/TwitchSettings`, `web/WebSettings`.
-- **Startup and shutdown**: `app/PhantomBotApplication` starts Spring, `PhantomBot` runs the startup steps, and
-  `app/StopCoordinator` stops everything in order. The steps are beans in their own packages, such as
-  `datastore/DatastoreBootstrap`, `script/ScriptBootstrap`, `twitch/BotIdentity` and `web/WebStartup`.
+  `twitch/TwitchSettings`, `web/WebSettings`. After a save on Bot Setup, `config/PropertiesReloadListeners` runs ordered Spring
+  event listeners: the sign-in values, the panel login, the setup link, the Twitch API token, the log's time zone, the viewer
+  cache, and last the `propertiesReloaded` event for the scripts.
+- **Events**: an event only Java code handles is a Spring event; the bot's event bus (`event/`) carries the events sent to the
+  scripts.
+- **Startup and shutdown**: `app/PhantomBotApplication` starts Spring; its initializer turns on debug output, sets up the logging
+  and prints the banner before any bean is created. `PhantomBot` then runs the startup steps in order and calls the `start()`
+  methods of the parts each one needs, through `web/WebStartup`, `script/ScriptBootstrap` and `twitch/ChannelJoinService`.
+  `app/StopCoordinator` stops everything in a fixed order.
 
 ## Tests
 
