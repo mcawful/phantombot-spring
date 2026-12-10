@@ -108,6 +108,54 @@ Use a copy, never the folder or volume of a bot you rely on:
 
 Your original bot stays as it was; start it as usual to go back.
 
+## Code layout
+
+The Java code is in `src/main/java/tv/phantombot/`, in packages by feature. Each bean sits next to the code it serves; there are no
+`controller` or `service` folders. All beans are plain `@Component`s with constructor injection.
+
+**Controllers.** The web entry points implement `WebController` and register their routes in `WebHandlerRegistry` rather than
+using Spring MVC annotations, which keeps the answers to `HEAD`, `OPTIONS` and unknown methods the same as upstream's.
+
+| Class | Serves |
+|---|---|
+| `web/api/ApiController` | `/dbquery`, `/inistore`, `/lang`, `/logs`, `/authcheck` and the other API paths |
+| `web/pages/OpenPagesController` | files that need no sign-in, `/presence`, `/sslcheck`, `/passkeycheck` |
+| `web/pages/PanelPagesController` | the panel and the Song Requests player |
+| `web/setup/SetupController` | Bot Setup |
+| `web/oauth/OAuthController` | the OAuth pages |
+
+**Services.**
+
+| Package | Services |
+|---|---|
+| `app/` | `ClassDataArchiveService`, `PidFileService`, `UpdateCheckService` |
+| `datastore/` | `DatabaseBackupService` |
+| `scheduling/` | `ExecutorService` |
+| `twitch/` | `ChannelJoinService`, `auth/TwitchAuthService`, `tmi/ChatConnectionService` |
+| `web/data/` | `DatabaseQueryService`: database reads for the API, the panel and the player |
+| `web/oauth/` | `TwitchOAuthService` |
+| `web/panel/` | `LangFileService` |
+| `web/panel/user/` | `PanelUserService`, `PanelAuthenticationService`, `PanelPermissionService` |
+| `web/passkeys/` | `PasskeyService` |
+| `web/security/` | `CredentialsService`, `PanelSignInService` |
+| `web/server/` | `TlsContextService` |
+| `web/setup/` | `BotPropertiesService` |
+| `web/ytplayer/` | `YouTubePlayerService` |
+
+**Other beans.**
+
+- **Panel websocket actions**, `web/panel/actions/`: one bean per group of actions (such as `VersionAction`, `ScriptEventAction`,
+  `PanelUserAdminAction`), called by `PanelActionDispatcher`. The websocket connections themselves are in `web/server/`
+  (`WebSocketFront`, `WsSessionRegistry`).
+- **Console commands**, `console/commands/`: six beans by topic, such as `ConnectionConsoleCommands` and
+  `PanelUserConsoleCommands`, found through `ConsoleCommandRegistry`.
+- **Settings**: one class per area, in its package: `app/DebugSettings`, `datastore/DatastoreSettings`,
+  `discord/DiscordSettings`, `integrations/IntegrationSettings`, `net/NetworkSettings`, `script/ScriptSettings`,
+  `twitch/TwitchSettings`, `web/WebSettings`.
+- **Startup and shutdown**: `app/PhantomBotApplication` starts Spring, `PhantomBot` runs the startup steps, and
+  `app/StopCoordinator` stops everything in order. The steps are beans in their own packages, such as
+  `datastore/DatastoreBootstrap`, `script/ScriptBootstrap`, `twitch/BotIdentity` and `web/WebStartup`.
+
 ## Tests
 
 ```sh
