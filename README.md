@@ -54,30 +54,34 @@ It is based on PhantomBot v3.24.7.0. There are no releases or published images; 
 
 ## Performance
 
-Measured against upstream v3.24.7.0 with throwaway bots on the same CPUs, while this version still ran on Java 17. Java 25
-changed only idle memory, which is about 50 MB higher, and not startup:
+Measured against upstream v3.24.7.0 with throwaway bots in Docker on the same four CPU cores:
 
 | | This version | Upstream |
 |---|---|---|
-| Startup | 4.0 s | 3.7 s |
-| Memory, idle | about 250-270 MB (Java 25: about 50 MB more) | about 170-180 MB |
-| Memory, after a load test | 429-479 MB | 485-568 MB |
+| Startup, Docker image | 3.3 s | 3.6 s |
+| Startup, class data sharing archive (see below) | 4.0 s | |
+| Memory, idle | about 300-320 MB | about 180-190 MB |
+| Memory, after a load test | 454-477 MB | 513-516 MB |
 
 Requests per second, as a share of upstream's:
 
 | | 1 client | 16 clients |
 |---|---|---|
-| Pages and scripts with gzip (browsers, OBS) | 0.98-1.03 | 1.03-1.10 |
-| Pages and scripts without gzip | 0.84-0.88 | 0.95-0.99 |
-| `/presence`, `/authcheck` | 0.82-0.86 | 1.05-1.13 |
-| Panel websocket messages | 0.72 | 0.85 |
+| Pages and scripts with gzip (browsers, OBS) | 0.98-1.07 | 1.04-1.12 |
+| Pages and scripts without gzip | 0.86-0.91 | 0.97-1.02 |
+| `/presence`, `/authcheck` | 0.88-0.89 | 1.06-1.15 |
+| Panel websocket messages | 0.72 | 0.83 |
 
 The single-client difference is a fraction of a millisecond per request: the cost of Spring's web layer, and of running panel
 actions off the web server's I/O thread so that a slow one does not hold up other connections. Running that work on virtual
 threads let the bot handle 9-12% more panel websocket messages and 2-4% more requests for the signed-in panel page at 16 clients,
 but it is not used: SQLite waits for a locked database inside its native code, which holds a virtual thread's carrier, so a few
-such waits stopped every other request. The first start makes a class data sharing archive (`PhantomBot.jsa`) in the
-background; later starts use it and are about two seconds faster.
+such waits stopped every other request.
+
+Starting takes about half again as much processor time as upstream (8.7 s against 5.9 s, spread over the cores), for
+Spring itself and because every part of the bot is created at startup. Two kinds of cache shorten the wait. The Docker image
+comes with an ahead-of-time cache (`PhantomBot.aot`). A bot run from the `dist` folder or its zip makes a class data sharing
+archive (`PhantomBot.jsa`) in the background on its first start; later starts use it and are about two seconds faster.
 
 ## Requirements
 
@@ -110,9 +114,10 @@ docker build -t phantombot-spring .
 docker run -d --name phantombot -p 25000:25000 -v phantombot_data:/opt/PhantomBot_data phantombot-spring
 ```
 
-The image keeps the bot's data in `/opt/PhantomBot_data`, as the official image does, and makes its class data sharing archive
-while it is built. The `docker-compose.yml` in this repository is upstream's and pulls the official image: to use it, set its
-`image` line to `phantombot-spring` and leave out its `ouroboros` profile, which updates from the official image.
+The image keeps the bot's data in `/opt/PhantomBot_data`, as the official image does. The build starts the bot once, without a
+Twitch login, to make its ahead-of-time cache; nothing else from that start is in the image. The `docker-compose.yml` in this
+repository is upstream's and pulls the official image: to use it, set its `image` line to `phantombot-spring` and leave out its
+`ouroboros` profile, which updates from the official image.
 
 ### Trying it with an existing bot's data
 
