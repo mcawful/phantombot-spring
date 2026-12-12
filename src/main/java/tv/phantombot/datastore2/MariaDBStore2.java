@@ -38,6 +38,7 @@ import org.jooq.DataType;
 import org.jooq.Index;
 import org.jooq.InsertSetMoreStep;
 import org.jooq.InsertSetStep;
+import org.jooq.Meta;
 import org.jooq.SQLDialect;
 import org.jooq.UniqueKey;
 import org.jooq.impl.DefaultDataType;
@@ -51,7 +52,7 @@ import tv.phantombot.util.PathValidator;
 import tv.phantombot.config.CaselessProperties;
 
 /**
- * Provides a {@link Datastore2} driver for MariaDB v11.x
+ * Provides a {@link Datastore2} driver for MariaDB 11.8 or newer
  *
  * @author gmt2001
  */
@@ -87,14 +88,17 @@ public final class MariaDBStore2 extends Datastore2 {
         }
 
         if (DATASTORE_SETTINGS.mysqlPort().isEmpty()) {
-            connectionString = "jdbc:mariadb://" + DATASTORE_SETTINGS.mysqlHost() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false") + "&user=" + DATASTORE_SETTINGS.mysqlUser() + "&password=" + DATASTORE_SETTINGS.mysqlPass();
+            connectionString = "jdbc:mariadb://" + DATASTORE_SETTINGS.mysqlHost() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false");
         } else {
-            connectionString = "jdbc:mariadb://" + DATASTORE_SETTINGS.mysqlHost() + ":" + DATASTORE_SETTINGS.mysqlPort() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false") + "&user=" + DATASTORE_SETTINGS.mysqlUser() + "&password=" + DATASTORE_SETTINGS.mysqlPass();
+            connectionString = "jdbc:mariadb://" + DATASTORE_SETTINGS.mysqlHost() + ":" + DATASTORE_SETTINGS.mysqlPort() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false");
         }
 
         MariaDbDataSource dataSource = new MariaDbDataSource();
         try {
             dataSource.setUrl(connectionString);
+            // The user and password are not in the address, where they would need escaping and would show in its logs
+            dataSource.setUser(DATASTORE_SETTINGS.mysqlUser());
+            dataSource.setPassword(DATASTORE_SETTINGS.mysqlPass());
         } catch (SQLException ex) {
             ex.printStackTrace(System.err);
         }
@@ -121,6 +125,16 @@ public final class MariaDBStore2 extends Datastore2 {
     @Override
     public DataType<String> longTextDataType() {
         return LONGTEXT;
+    }
+
+    /**
+     * {@inheritDoc}
+     * <p>
+     * Only the tables of the bot's own database, through {@link #currentSchemaMeta()}
+     */
+    @Override
+    public Meta meta() {
+        return this.currentSchemaMeta();
     }
 
     @Override
@@ -172,7 +186,7 @@ public final class MariaDBStore2 extends Datastore2 {
                         InsertSetMoreStep<?> ism = null;
                         for (org.jooq.Record record: this.dslContext()
                                 .selectFrom(oldtable).fetch().stream().collect(Collectors.toList())) {
-                                    record.changed(true);
+                                    record.touched(true);
                                     if (ism == null) {
                                         ism = is.set(record);
                                     } else {

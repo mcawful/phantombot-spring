@@ -39,6 +39,7 @@ import org.jooq.DataType;
 import org.jooq.Index;
 import org.jooq.InsertSetMoreStep;
 import org.jooq.InsertSetStep;
+import org.jooq.Meta;
 import org.jooq.SQLDialect;
 import org.jooq.UniqueKey;
 import org.jooq.impl.DefaultDataType;
@@ -52,7 +53,7 @@ import tv.phantombot.util.PathValidator;
 import tv.phantombot.config.CaselessProperties;
 
 /**
- * Provides a {@link Datastore2} driver for MySQL database v8.x
+ * Provides a {@link Datastore2} driver for MySQL 8.4 or newer
  *
  * @author gmt2001
  */
@@ -88,15 +89,18 @@ public final class MySQLStore2 extends Datastore2 {
         }
 
         if (DATASTORE_SETTINGS.mysqlPort().isEmpty()) {
-            connectionString = "jdbc:mysql://" + DATASTORE_SETTINGS.mysqlHost() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false") + "&user=" + DATASTORE_SETTINGS.mysqlUser() + "&password=" + DATASTORE_SETTINGS.mysqlPass();
+            connectionString = "jdbc:mysql://" + DATASTORE_SETTINGS.mysqlHost() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false");
         } else {
-            connectionString = "jdbc:mysql://" + DATASTORE_SETTINGS.mysqlHost() + ":" + DATASTORE_SETTINGS.mysqlPort() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false") + "&user=" + DATASTORE_SETTINGS.mysqlUser() + "&password=" + DATASTORE_SETTINGS.mysqlPass();
+            connectionString = "jdbc:mysql://" + DATASTORE_SETTINGS.mysqlHost() + ":" + DATASTORE_SETTINGS.mysqlPort() + "/" + dbname + "?useSSL=" + (DATASTORE_SETTINGS.mysqlSsl() ? "true" : "false");
         }
 
         MysqlConnectionPoolDataSource dataSource = new MysqlConnectionPoolDataSource();
         dataSource.setURL(connectionString);
 
         try {
+            // The user and password are not in the address, where they would need escaping and would show in its logs
+            dataSource.setUser(DATASTORE_SETTINGS.mysqlUser());
+            dataSource.setPassword(DATASTORE_SETTINGS.mysqlPass());
             //Ensure correct collation and encoding
             dataSource.setConnectionCollation("utf8mb4_general_ci");
             dataSource.setCharacterEncoding("UTF-8");
@@ -129,6 +133,16 @@ public final class MySQLStore2 extends Datastore2 {
         return LONGTEXT;
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * Only the tables of the bot's own database, through {@link #currentSchemaMeta()}
+     */
+    @Override
+    public Meta meta() {
+        return this.currentSchemaMeta();
+    }
+
     @Override
     public boolean supportsBackup() {
         return true;
@@ -136,7 +150,7 @@ public final class MySQLStore2 extends Datastore2 {
 
     @Override
     public String backupFileName() {
-        return "mariadb." + Datastore2.timestamp() + ".sql";
+        return "mysql." + Datastore2.timestamp() + ".sql";
     }
 
     @Override
@@ -178,7 +192,7 @@ public final class MySQLStore2 extends Datastore2 {
                         InsertSetMoreStep<?> ism = null;
                         for (org.jooq.Record record: this.dslContext()
                                 .selectFrom(oldtable).fetch().stream().collect(Collectors.toList())) {
-                                    record.changed(true);
+                                    record.touched(true);
                                     if (ism == null) {
                                         ism = is.set(record);
                                     } else {

@@ -25,8 +25,12 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.jooq.Configuration;
 import org.jooq.DSLContext;
@@ -40,7 +44,7 @@ import org.jooq.SelectSeekStep1;
 import org.jooq.SelectWhereStep;
 import org.jooq.SortOrder;
 import org.jooq.Table;
-import org.jooq.exception.DataAccessException;
+import org.jooq.exception.IntegrityConstraintViolationException;
 import org.jooq.exception.TooManyRowsException;
 import org.jooq.impl.SQLDataType;
 
@@ -60,6 +64,11 @@ public final class DataStore {
      * Table name prefix for all tables created as {@link SectionVariableValueTable}
      */
     public static final String PREFIX = "phantombot_";
+    /**
+     * Locks for the increase and decrease methods, chosen by table and key, so that two changes of one value at the same time
+     * both count
+     */
+    private final ReentrantLock[] changeLocks = Stream.generate(ReentrantLock::new).limit(32).toArray(ReentrantLock[]::new);
     /**
      * Provides an instance of {@link DataStore}
      *
@@ -780,11 +789,33 @@ public final class DataStore {
      */
     public void SetString(String fName, String section, String key, String value) {
         SectionVariableValueTable table = SectionVariableValueTable.instance(DataStore.PREFIX + fName);
-        SectionVariableValueRecord record = this.OptRecord(table, section, key)
-            .orElseGet(() -> new SectionVariableValueRecord(table, section, key, value));
-        record.value(value);
-        record.changed(true);
-        record.merge();
+        retryOnDuplicateKey(() -> {
+            SectionVariableValueRecord record = this.OptRecord(table, section, key)
+                .orElseGet(() -> new SectionVariableValueRecord(table, section, key, value));
+            record.value(value);
+            record.touched(true);
+            record.merge();
+        });
+    }
+
+    /**
+     * Runs a write that inserts the rows of keys that do not exist yet, and runs it again if another write inserted one of
+     * them first. On H2 a merge checks for the row and then inserts it, so two first writes of one key at the same moment
+     * fail one with a duplicate key; run again, it finds the row and updates it
+     *
+     * @param write the write
+     */
+    private static void retryOnDuplicateKey(Runnable write) {
+        for (int attempt = 1;; attempt++) {
+            try {
+                write.run();
+                return;
+            } catch (IntegrityConstraintViolationException ex) {
+                if (attempt == 3) {
+                    throw ex;
+                }
+            }
+        }
     }
 
     /**
@@ -821,15 +852,8 @@ public final class DataStore {
         if (table != null) {
             final int famount = amount;
             final String sfamount = Integer.toString(famount);
-            dsl().batched(c -> {
-                try {
-                    c.dsl().startTransaction().execute();
-                } catch (DataAccessException ex) {
-                    if (!ex.getMessage().contains("cannot start a transaction within a transaction")) {
-                        throw ex;
-                    }
-                }
-
+            // One transaction, so a failure part way changes nothing and leaves no transaction open on the pooled connection
+            dsl().transaction(t -> t.dsl().batched(c -> {
                 int numUpdate;
                 if (section == null) {
                     numUpdate = c.dsl().update(table)
@@ -856,9 +880,7 @@ public final class DataStore {
 
                     iq.onDuplicateKeyIgnore().execute();
                 }
-
-                c.dsl().commit().execute();
-            });
+            }));
         }
     }
 
@@ -876,15 +898,8 @@ public final class DataStore {
         SectionVariableValueTable table = SectionVariableValueTable.instance(DataStore.PREFIX + fName);
 
         if (table != null) {
-            dsl().batched(c -> {
-                try {
-                    c.dsl().startTransaction().execute();
-                } catch (DataAccessException ex) {
-                    if (!ex.getMessage().contains("cannot start a transaction within a transaction")) {
-                        throw ex;
-                    }
-                }
-
+            // One transaction, so a failure part way changes nothing and leaves no transaction open on the pooled connection
+            retryOnDuplicateKey(() -> dsl().transaction(t -> t.dsl().batched(c -> {
                 List<SectionVariableValueRecord> records = new ArrayList<>();
                 for (int i = 0; i < Math.min(keys.length, values.length); i++) {
                     SectionVariableValueRecord record = new SectionVariableValueRecord(table, section, keys[i], values[i]);
@@ -893,9 +908,7 @@ public final class DataStore {
                 }
 
                 c.dsl().batchMerge(records).execute();
-
-                c.dsl().commit().execute();
-            });
+            })));
         }
     }
 
@@ -991,7 +1004,7 @@ public final class DataStore {
             return false;
         }
         record.value(sval);
-        record.changed(true);
+        record.touched(true);
         return record.merge() == 1;
     }
 
@@ -1404,7 +1417,31 @@ public final class DataStore {
     }
 
     /**
+     * Reads, changes and writes a value while holding the lock of its table and key, so that a change made at the same time by
+     * another thread of the bot is not lost
+     * <p>
+     * The section is left out of the choice of lock, so a {@code null} section, which reads any section, shares the lock of each.
+     * The key is matched ignoring letter case, as MySQL and MariaDB match it
+     *
+     * @param fName a table name, without the {@code phantombot_} prefix
+     * @param key the value of the {@code variable} column
+     * @param change reads and writes the value
+     */
+    private void change(String fName, String key, Runnable change) {
+        ReentrantLock lock = this.changeLocks[Math.floorMod(Objects.hash(fName.toLowerCase(Locale.ROOT), key == null ? null : key.toLowerCase(Locale.ROOT)), this.changeLocks.length)];
+        lock.lock();
+        try {
+            change.run();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Increases the value of the {@code value} column as an integer in the given table, section, and key
+     * <p>
+     * Increases and decreases made at the same time by other threads of the bot all count; changes by another program writing the
+     * same database are not locked against
      *
      * @param fName a table name, without the {@code phantombot_} prefix
      * @param section a section name. {@code ""} (empty string) for the default section; {@code null} for all sections
@@ -1416,9 +1453,7 @@ public final class DataStore {
             return;
         }
 
-        int ival = GetInteger(fName, section, key);
-        ival += amount;
-        SetInteger(fName, section, key, ival);
+        this.change(fName, key, () -> SetInteger(fName, section, key, GetInteger(fName, section, key) + amount));
     }
 
     /**
@@ -1445,9 +1480,7 @@ public final class DataStore {
             return;
         }
 
-        long ival = GetLong(fName, section, key);
-        ival += amount;
-        SetLong(fName, section, key, ival);
+        this.change(fName, key, () -> SetLong(fName, section, key, GetLong(fName, section, key) + amount));
     }
 
     /**
@@ -1474,9 +1507,7 @@ public final class DataStore {
             return;
         }
 
-        double ival = GetDouble(fName, section, key);
-        ival += amount;
-        SetDouble(fName, section, key, ival);
+        this.change(fName, key, () -> SetDouble(fName, section, key, GetDouble(fName, section, key) + amount));
     }
 
     /**
@@ -1503,9 +1534,7 @@ public final class DataStore {
             return;
         }
 
-        float ival = GetFloat(fName, section, key);
-        ival += amount;
-        SetFloat(fName, section, key, ival);
+        this.change(fName, key, () -> SetFloat(fName, section, key, GetFloat(fName, section, key) + amount));
     }
 
     /**
