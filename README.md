@@ -26,35 +26,41 @@ It is based on PhantomBot v3.24.7.0. There are no releases or published images; 
   panel users, passkeys, console commands, database, backups, update checks), and they start and stop in a fixed order.
 - **Web server:** Spring WebFlux on Reactor Netty, with Spring Security for sign-in, instead of a hand-written Netty server. The
   pages, the API, Bot Setup and OAuth are controllers; the panel's websocket actions are separate classes.
+- **Database:** connections are pooled with HikariCP, related writes (such as a panel user and its passkeys) run in one Spring
+  transaction, and jOOQ 3.21 is set up through Spring Boot. MySQL needs version 8.4 or newer, and MariaDB 11.8 or newer (upstream
+  takes MariaDB 10.11).
 - **Settings:** each area has a typed settings class, and a test keeps them in step with the generated Bot Setup page. Saving the
   Twitch Client ID or Secret there now gets a new app token right away.
 - **Errors:** a failing background task is logged instead of disappearing, and a database that can not be opened ends the bot
   with a message instead of leaving it hanging.
 - **Secrets in logs:** passwords and tokens are kept out of the logs, debug output and request logs.
-- **Tests:** about 440 unit and contract tests and 300 integration tests, which start real bots in temporary folders and check
-  every web route with every kind of sign-in, the websockets, the database stores, the console commands, and the startup and
-  shutdown order. Upstream has no tests.
+- **Tests:** about 440 unit and contract tests, 50 database tests on H2 and SQLite, and 300 integration tests, which start real
+  bots in temporary folders and check every web route with every kind of sign-in, the websockets, the database stores, the console
+  commands, and the startup and shutdown order. Upstream has no tests.
 - **Fixes:** a number of upstream bugs are fixed here, among them `!blacklist add` and `remove`, `!notice addgame`, the VIP flag
   being set backwards, refreshed tokens not being saved after a save on the OAuth page, console setup commands losing their
-  answers, script timers running on after the database closed at shutdown, the bot and broadcaster not being looked up again
-  after a settings save, and a `restartcmd` of several words running only its first word on Linux and macOS.
+  answers, script timers running on after the database closed at shutdown, the bot and broadcaster not being looked up again after
+  a settings save, a `restartcmd` of several words running only its first word outside Windows, points and other counters
+  losing changes made at the same moment, a new database on a MySQL or MariaDB server where the same user already has another
+  bot's database getting none of its tables, MySQL backups being named `mariadb`, and `dumpthreads` writing a heap dump.
 
 ## What stays the same
 
 - The commands, the panel, the overlay and player pages, and every web address.
-- `botlogin.txt` and the database: an existing bot's `config` folder can be used as it is (see below).
+- `botlogin.txt` and the database: an existing bot's `config` folder can be used as it is (see below); a MySQL or MariaDB server
+  must meet the versions under Requirements.
 - Every `$` global and event hook that scripts use. Custom scripts keep working unless they name the bot's Java classes through
   `Packages` or call `instance()`; see [Updating custom scripts](docs/guides/content/developerdocs/scriptmigration.md).
 
 ## Performance
 
-Measured against upstream v3.24.7.0 with throwaway bots on the same CPUs, while this version still ran on Java 17. On Java 25
-it measures the same in every row except idle memory, which is about 50 MB higher, and startup, which is no slower:
+Measured against upstream v3.24.7.0 with throwaway bots on the same CPUs, while this version still ran on Java 17. Java 25
+changed only idle memory, which is about 50 MB higher, and not startup:
 
 | | This version | Upstream |
 |---|---|---|
 | Startup | 4.0 s | 3.7 s |
-| Memory, idle | about 250-270 MB | about 170-180 MB |
+| Memory, idle | about 250-270 MB (Java 25: about 50 MB more) | about 170-180 MB |
 | Memory, after a load test | 429-479 MB | 485-568 MB |
 
 Requests per second, as a share of upstream's:
@@ -67,8 +73,11 @@ Requests per second, as a share of upstream's:
 | Panel websocket messages | 0.72 | 0.85 |
 
 The single-client difference is a fraction of a millisecond per request: the cost of Spring's web layer, and of running panel
-actions off the web server's I/O thread so that a slow one does not hold up other connections. The first start makes a class data
-sharing archive (`PhantomBot.jsa`) in the background; later starts use it and are about two seconds faster.
+actions off the web server's I/O thread so that a slow one does not hold up other connections. Running that work on virtual
+threads let the bot handle 9-12% more panel websocket messages and 2-4% more requests for the signed-in panel page at 16 clients,
+but it is not used: SQLite waits for a locked database inside its native code, which holds a virtual thread's carrier, so a few
+such waits stopped every other request. The first start makes a class data sharing archive (`PhantomBot.jsa`) in the
+background; later starts use it and are about two seconds faster.
 
 ## Requirements
 
@@ -76,6 +85,9 @@ Java 25, where upstream PhantomBot uses Java 17. The built bot includes Java 25 
 (Apple silicon) and Linux (x64 and ARM 64-bit); other systems, such as Intel Macs and 32-bit ones, need a
 [Java 25 runtime](https://adoptium.net/temurin/releases?version=25).
 Building it needs a Java 25 JDK; the Gradle wrapper downloads Gradle itself.
+
+A bot that keeps its data in MySQL needs MySQL 8.4 or newer, and one on MariaDB needs MariaDB 11.8 or newer; upgrade the database
+server first. The built-in H2 database and SQLite need nothing extra.
 
 ## Building and running
 
@@ -108,7 +120,10 @@ Use a copy, never the folder or volume of a bot you rely on:
 
 1. Stop the bot and copy its whole folder (or its Docker volume).
 2. Copy the copied `config` folder into `dist/PhantomBot-custom`, plus `scripts/lang/custom` and any custom scripts you added.
-3. Start this version from `dist/PhantomBot-custom`.
+3. If the bot keeps its data in MySQL or MariaDB, the data is on the database server, not in the folder: copy the database to a
+   new one and set `mysqlname` in the copied `config/botlogin.txt` to it. The server must be MySQL 8.4 or newer, or MariaDB 11.8
+   or newer; this version can not read an older one, not even to convert it with `convertdb`.
+4. Start this version from `dist/PhantomBot-custom`.
 
 Your original bot stays as it was; start it as usual to go back.
 
@@ -159,7 +174,8 @@ and setup links) and `web/passkeys/PanelSessionStore` (passkey sign-in sessions)
 
 - **Configuration**: `scheduling/SchedulingConfiguration` (the shared thread pool, and the task scheduler that runs the
   `@Scheduled` jobs on it), `web/security/WebSecurityConfiguration` (the sign-in chains) and the datastore factory in
-  `datastore2/Datastore2`, which loads the database, switches an old SQLite bot and creates the missing tables.
+  `datastore2/Datastore2`, which loads the database with its HikariCP pool and Spring transaction manager, hands it to Spring
+  Boot's jOOQ setup, switches an old SQLite bot and creates the missing tables.
 - **Panel websocket actions**, `web/panel/actions/`: one bean per group of actions (such as `VersionAction`, `ScriptEventAction`,
   `PanelUserAdminAction`), called by `PanelActionDispatcher`. `ScriptEventAction` also hands a request to the
   `web/panel/PanelScriptEndpoint` bean of its script name (restarts, social account links, Streamlabs). The websocket connections
@@ -182,8 +198,9 @@ and setup links) and `web/passkeys/PanelSessionStore` (passkey sign-in sessions)
 
 ```sh
 ./gradlew test               # unit and contract tests
-./gradlew integrationTest    # starts throwaway bots on free ports, about 10 minutes
-./gradlew check              # both
+./gradlew databaseTest       # the database stores and transactions, on H2 and SQLite
+./gradlew integrationTest    # starts throwaway bots on free ports, about 15 minutes
+./gradlew check              # all three
 ```
 
 The integration tests need no Twitch or Discord account; they use made-up credentials and never connect to chat.
